@@ -10,10 +10,9 @@ STAND_KNEE_ANGLE = 160
 STAND_THIGH_RATIO = 0.8
 # 脖子到膝蓋距離 / 脖子到髖部距離 >= 此值視為站姿（坐姿約 1.0~1.3，站姿約 1.8~2.0）
 STAND_NECK_KNEE_RATIO = 1.8
-CHEST_KEYPOINT_CONF = 0.4
 IOU_THRESHOLD = 0.25
-# 人體框與座位框的交集面積 / 座位面積 >= 此值才算坐在該座位
-SEAT_OVERLAP_THRESHOLD = 0.25
+PERSON_OVERLAP_THRESHOLD = 0.25
+SEATED_KNEE_HEIGHT_RATIO = 0.45
 
 
 def compute_iou(box_a, box_b):
@@ -129,30 +128,6 @@ def is_standing(kpts, conf, person_box=None, chair_box=None, chest_outside=False
     return False
 
 
-def chest_points(keypoints, confidences, confidence_threshold=CHEST_KEYPOINT_CONF):
-    """以左右肩關節的中點代表胸口；肩膀不可信時填 None，順序與人體框相同。"""
-    chests = []
-    for index, person_keypoints in enumerate(keypoints):
-        if len(person_keypoints) <= 6:
-            chests.append(None)
-            continue
-        if confidences is not None and (
-            index >= len(confidences)
-            or len(confidences[index]) <= 6
-            or confidences[index][5] < confidence_threshold
-            or confidences[index][6] < confidence_threshold
-        ):
-            chests.append(None)
-            continue
-        left_shoulder = person_keypoints[5]
-        right_shoulder = person_keypoints[6]
-        chests.append((
-            (float(left_shoulder[0]) + float(right_shoulder[0])) / 2,
-            (float(left_shoulder[1]) + float(right_shoulder[1])) / 2,
-        ))
-    return chests
-
-
 def seat_box(points):
     """四邊形座位 ROI 的外接矩形 (x1, y1, x2, y2)。"""
     x1, y1 = points[0]
@@ -160,65 +135,53 @@ def seat_box(points):
     return (x1, y1, x2, y2)
 
 
-def chest_outside_seat(chest, box, top_margin=0.0):
-    """胸口不在對應座位 ROI 內時回傳 True（站姿）。胸口不可信時回傳 False。
-
-    box 為 None 代表人體框與所有座位 ROI 都沒有重疊，胸口必然在 ROI 外。
-    """
-    if chest is None:
-        return False
-    if box is None:
-        return True
-    x, y = chest
-    top = box[1] - (box[3] - box[1]) * top_margin
-    return not (box[0] <= x <= box[2] and top <= y <= box[3])
-
-
-def evaluate_seat_occupancy(seats, boxes, keypoints, confidences, *, moving=None, chest_margin=0.0):
-    """排除站姿後，依人體框覆蓋的座位面積判斷占用。
-
-    回傳 (chests, detected, standing):
-    chests 每個人的胸口點或 None, detected 每個座位是否有人坐,
-    standing 每個人是否判定為站姿。
-    """
-    seat_boxes = [seat_box(seat["points"]) for seat in seats]
-    chests = chest_points(keypoints, confidences)
-
-    # 2. 由胸口高度及姿勢關節判斷站姿, 先排除站姿的人
-    standing = []
-    for index, person_box in enumerate(boxes):
-        related_seat = max(
-            seat_boxes, key=lambda box: compute_iou(person_box, box), default=None
+def seated_hip(kpts, conf):
+    """肩在髖部上方且膝蓋接近髖部高度時，回傳髖部中心。"""
+    def reliable(index):
+        return (
+            index < len(kpts)
+            and (conf is None or (index < len(conf) and conf[index] >= KPT_CONF_TH))
+            and any(kpts[index])
         )
-        if related_seat is not None and compute_iou(person_box, related_seat) == 0:
-            related_seat = None
-        chest = chests[index] if index < len(chests) else None
+
+    for shoulder, hip, knee in ((5, 11, 13), (6, 12, 14)):
+        if not all(reliable(joint) for joint in (shoulder, hip, knee)):
+            continue
+        torso_height = kpts[hip][1] - kpts[shoulder][1]
+        knee_offset = abs(kpts[knee][1] - kpts[hip][1])
+        if torso_height > 0 and knee_offset <= torso_height * SEATED_KNEE_HEIGHT_RATIO:
+            hips = [kpts[joint] for joint in (11, 12) if reliable(joint)]
+            return tuple(np.mean(hips, axis=0))
+    return None
+
+
+def evaluate_seat_occupancy(seats, boxes, keypoints, confidences):
+    """回傳逐席觀察（坐著 True、持續確認 None、無人 False）和逐人坐姿。"""
+    seat_boxes = [seat_box(seat["points"]) for seat in seats]
+    observations = [False] * len(seats)
+    seated = []
+    for index, person_box in enumerate(boxes):
         kpts = keypoints[index] if index < len(keypoints) else []
         conf = (
             confidences[index]
             if confidences is not None and index < len(confidences) else None
         )
-        chest_out = chest_outside_seat(chest, related_seat, chest_margin)
-        standing.append(is_standing(
-            kpts, conf, person_box, related_seat, chest_out,
-            moving=moving is not None and moving[index],
-        ))
-
-    # 3. 坐姿的人與座位 ROI 計算「交集面積 / 座位面積」, 取最大且超過門檻的座位
-    detected = [False] * len(seats)
-    for index, person_box in enumerate(boxes):
-        if standing[index]:
+        hip = seated_hip(kpts, conf)
+        seated.append(hip is not None)
+        overlaps = [seat_overlap_ratio(person_box, box) for box in seat_boxes]
+        candidates = [
+            seat_index
+            for seat_index, (x1, y1, x2, y2) in enumerate(seat_boxes)
+            if hip is not None and x1 <= hip[0] <= x2 and y1 <= hip[1] <= y2
+        ]
+        if candidates:
+            seat_index = max(candidates, key=overlaps.__getitem__)
+            observations[seat_index] = True
             continue
-        best_overlap = 0.0
-        best_seat = -1
-        for seat_index, box in enumerate(seat_boxes):
-            overlap = seat_overlap_ratio(person_box, box)
-            if overlap > best_overlap:
-                best_overlap = overlap
-                best_seat = seat_index
-        if best_seat >= 0 and best_overlap >= SEAT_OVERLAP_THRESHOLD:
-            detected[best_seat] = True
-    return chests, detected, standing
+        for seat_index, overlap in enumerate(overlaps):
+            if overlap >= PERSON_OVERLAP_THRESHOLD and observations[seat_index] is False:
+                observations[seat_index] = None
+    return observations, seated
 
 
 @dataclass
@@ -233,6 +196,8 @@ class SeatState:
         if self.candidate != detected:
             self.candidate = detected
             self.since = now
+        if detected is None:
+            return
         required = occupy_seconds if detected else empty_seconds
         if now - self.since >= required:
             self.occupied = detected

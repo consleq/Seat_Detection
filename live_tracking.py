@@ -73,18 +73,16 @@ class LiveSeats:
                 self.seats.append(LiveSeat(f"seat_{self.next_id}", box, now))
                 self.next_id += 1
 
-    def update_occupancy(self, detections, now, occupy_seconds, empty_seconds):
+    def update_occupancy(self, observations, now, occupy_seconds, empty_seconds):
         active = []
-        for seat, detected in zip(self.seats, detections):
-            if detected:
+        for seat, observation in zip(self.seats, observations):
+            if observation is True:
                 seat.last_evidence = now
-            if seat.visible or detected:
-                seat.state.update(detected, now, occupy_seconds, empty_seconds)
-            else:
-                # A hidden chair without a matched sitter gives no evidence of vacancy.
-                seat.state.candidate = None
+            if not seat.visible and observation is not True:
+                observation = None
+            seat.state.update(observation, now, occupy_seconds, empty_seconds)
             if now - seat.last_evidence < CHAIR_GRACE_SECONDS:
-                active.append((seat, detected))
+                active.append((seat, observation))
         self.seats = [seat for seat, _ in active]
         return active
 

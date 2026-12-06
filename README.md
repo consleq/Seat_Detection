@@ -39,21 +39,23 @@ Iriun 相機預設使用編號 `1`。若要更換相機，修改 `seat_selector.
 | `--conf 數值` | `0.4` | 設定人體偵測信心門檻，範圍為大於 0 至 1。 |
 | `--chair-model 路徑` | `yolov8n.pt` | 指定即時模式使用的 YOLO 椅子偵測模型。 |
 | `--chair-conf 數值` | `0.35` | 設定椅子偵測信心門檻，範圍為大於 0 至 1。 |
-| `--occupy-seconds 秒數` | `2` | 持續偵測有人達到指定秒數後，確認座位已占用。 |
-| `--empty-seconds 秒數` | `5` | 持續偵測無人達到指定秒數後，確認座位為空位。 |
-| `--movement-threshold 比例` | `0.12` | 設定判為移動所需的外框中心位移，以人體框平均高度為基準。 |
+| `--occupy-seconds 秒數` | `5` | 確認坐姿占用所需秒數，預設5秒。 |
+| `--empty-seconds 秒數` | `10` | 座位區域連續無人達到指定秒數後，確認座位為空位。 |
+| `--movement-threshold 比例` | `0.12` | 設定畫面顯示 `Moving` 所需的外框中心位移，以人體框平均高度為基準。 |
 | `--no-firebase` | 有憑證時同步 | 關閉 Firestore 同步，只在本機辨識。 |
 
 多個參數可以用空格接在同一條指令後。`--no-firebase` 是開關，直接加上即可。
 
 ```powershell
-python main.py --chair-conf 0.45 --occupy-seconds 3 --no-firebase
-python main.py --seats seats.json --empty-seconds 8 --no-firebase
+python main.py --chair-conf 0.45 --no-firebase
+python main.py --seats seats.json --no-firebase
 ```
 
 ## 占用判定
 
-站姿的第一項檢查是人體是否移動。程式比較同一人在約半秒內的外框中心位移，達到移動門檻時標示 `Moving`，並排除占用判定。其餘人員再依關節和胸口位置判斷站姿。即時椅框的胸口檢查範圍會往上延伸半個椅框高度。程式依人體框覆蓋椅框的比例分配座位，覆蓋至少 25% 才會計入。
+固定座位和即時座位都用肩、髖、膝的關節位置判斷坐姿。確認坐姿且髖部中心落在座位框內時，預設立即標為占用。若髖部同時落在多個座位框內，選人體框覆蓋比例最高的一席。
+
+座位區域連續 10 秒無人後才標為空位。有人站在座位區域，或偵測到人體但暫時看不清坐姿時，人體框覆蓋座位框達 25% 就會中斷無人計時，並保留上一個已確認的狀態。即時模式短暫看不到椅子時，也會中斷該座位的無人計時。
 
 ## Firestore 同步
 

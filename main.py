@@ -19,7 +19,6 @@ from pose_seat_detection import KPT_CONF_TH, SeatState, evaluate_seat_occupancy
 
 WINDOW = "Restaurant Seat Detection"
 TEMP_SEATS_PATH = Path(__file__).resolve().with_name("temp_seats.json")
-LIVE_CHEST_MARGIN = 0.5
 SNAPSHOT_INTERVAL = 0.5
 FIREBASE_INTERVAL = 1.0
 JOINT_MARKERS = (
@@ -34,17 +33,19 @@ JOINT_MARKERS = (
 
 def parse_args():
     # 直接執行時採用 default, 也能以命令列暫時覆寫辨識參數
-    # 例如: python main.py --occupy-seconds 3
+    # 例如: python main.py --no-firebase
     parser = argparse.ArgumentParser(description="即時偵測椅子並判斷占用狀態。")
     parser.add_argument("--seats", type=Path, help="使用固定座位設定檔並關閉即時椅子偵測")
     parser.add_argument("--model", default="yolov8n-pose.pt", help="YOLO 姿勢模型檔案")
     parser.add_argument("--conf", type=float, default=0.4, help="人體偵測信心門檻")
     parser.add_argument("--chair-model", default="yolov8n.pt", help="YOLO 椅子物件偵測模型檔案")
     parser.add_argument("--chair-conf", type=float, default=0.35, help="椅子偵測信心門檻")
-    parser.add_argument("--occupy-seconds", type=float, default=2.0)
-    parser.add_argument("--empty-seconds", type=float, default=5.0)
+    parser.add_argument("--occupy-seconds", type=float, default=5.0,
+                        help="確認坐姿占用所需秒數")
+    parser.add_argument("--empty-seconds", type=float, default=10.0,
+                        help="確認空位所需的連續無人秒數（預設 10）")
     parser.add_argument("--movement-threshold", type=float, default=0.12,
-                        help="判為移動所需的中心位移與人體框高度比（預設 0.12）")
+                        help="顯示 Moving 所需的中心位移與人體框高度比（預設 0.12）")
     parser.add_argument("--no-firebase", action="store_true", help="只執行本機辨識")
     args = parser.parse_args()
     # conf 是模型對人體偵測的信心
@@ -142,8 +143,9 @@ def main():
                 fixed_published = True
         cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
         print("即時椅子偵測" if live else f"已載入 {len(fixed_seats)} 個固定座位。")
-        print(f"先檢查人體移動，再檢查姿勢；連續有人 {args.occupy_seconds:g} 秒占用，")
-        print(f"連續無人 {args.empty_seconds:g} 秒空位。按 Q / Esc 或關閉視窗結束。")
+        occupy_rule = f"坐姿持續 {args.occupy_seconds:g} 秒" if args.occupy_seconds else "偵測到坐姿立即"
+        print(f"座位內{occupy_rule}判為占用，連續無人 {args.empty_seconds:g} 秒判為空位。")
+        print("按 Q / Esc 或關閉視窗結束。")
         while True:
             # 4. 逐張讀取影格, 讀取失敗就停止, 不把斷線當作空位
             ok, frame = cap.read()
@@ -179,13 +181,12 @@ def main():
             else:
                 seats = fixed_seats
             moving = motion.update(boxes, now)
-            chests, seat_detections, standing = evaluate_seat_occupancy(
-                seats, boxes, keypoints, confidences, moving=moving,
-                chest_margin=LIVE_CHEST_MARGIN if live else 0.0,
+            seat_observations, seated = evaluate_seat_occupancy(
+                seats, boxes, keypoints, confidences,
             )
             if live:
                 active = live_seats.update_occupancy(
-                    seat_detections, now, args.occupy_seconds, args.empty_seconds,
+                    seat_observations, now, args.occupy_seconds, args.empty_seconds,
                 )
                 seat_rows = [(seat.as_seat(), seat.state, detected) for seat, detected in active]
                 latest_snapshot = {
@@ -208,27 +209,21 @@ def main():
                         )
                         last_sync_at = now
             else:
-                seat_rows = list(zip(seats, fixed_states, seat_detections))
+                seat_rows = list(zip(seats, fixed_states, seat_observations))
                 for seat, state, detected in seat_rows:
                     state.update(detected, now, args.occupy_seconds, args.empty_seconds)
                     if firebase:
-                        firebase.update_status(seat["id"], state.occupied)
+                        status = "checking" if state.occupied is None else state.occupied
+                        firebase.update_status(seat["id"], status)
 
-            # 人體外框: 灰色細框為站姿(已排除), 藍框為坐姿, 僅供檢查偵測是否正確
-            for box, is_stand, is_moving in zip(boxes, standing, moving):
+            # 藍框為偵測到坐姿的人，灰框為其餘人。
+            for box, is_seated, is_moving in zip(boxes, seated, moving):
                 x1, y1, x2, y2 = map(int, box)
-                color = (160, 160, 160) if is_stand else (255, 160, 0)
-                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 1 if is_stand else 2)
-                label = "Moving" if is_moving else ("Stand" if is_stand else "Sit")
+                color = (255, 160, 0) if is_seated else (160, 160, 160)
+                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2 if is_seated else 1)
+                label = "Sit" if is_seated else ("Moving" if is_moving else "Person")
                 cv2.putText(frame, label, (x1, max(12, y1 - 4)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1)
-            
-            # 6. 在畫面上標示胸口點與座位狀態, 僅供檢查偵測是否正確
-            for chest in chests:
-                if chest is None:
-                    continue
-                chest_x, chest_y = chest
-                cv2.circle(frame, (round(chest_x), round(chest_y)), 4, (255, 0, 255), -1)
 
             for person_index, person_keypoints in enumerate(keypoints):
                 person_confidences = (
@@ -263,7 +258,10 @@ def main():
                 x1, y1 = seat["points"][0]
                 x2, y2 = seat["points"][2]
                 cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-                text = f"{seat['id']}: {label} Sit {'in' if detected else 'out'}"
+                observation = "Seated" if detected is True else ""
+                if detected is None:
+                    observation = "Checking area"
+                text = f"{seat['id']}: {label} {observation}".rstrip()
                 # 若當前結果與確認狀態不同, 額外顯示目標狀態與已等待秒數
                 if state.candidate is not None and state.candidate != state.occupied:
                     target = "Occupied" if state.candidate else "Available"
