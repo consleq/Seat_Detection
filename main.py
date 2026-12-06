@@ -1,80 +1,61 @@
-"""固定座位 ROI + YOLO 人體偵測, 不判斷坐姿或站姿
+"""以 YOLO 即時偵測椅子及人體，判斷座位占用。"""
 
-先執行 python seat_selector.py 框選並儲存, 再執行 python main.py
-"""
-
-# argparse 讀取命令列參數, dataclass 簡化每個座位的狀態資料
+# argparse 讀取命令列參數
 import argparse
-from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
 # monotonic 計時不受使用者調整系統時間影響
 import time
+from uuid import uuid4
 
 import cv2
 
-# 共用相機編號, 設定檔位置和座位驗證函式, 匯入時不會啟動框選視窗
-from seat_selector import CAMERA_ID, OUTPUT_PATH, load_seats
+from live_tracking import LiveSeats, PersonMotion
+from stable_seats import StableSeats
+from seat_selector import CAMERA_ID, load_seats
+from pose_seat_detection import KPT_CONF_TH, SeatState, evaluate_seat_occupancy
 
 
 WINDOW = "Restaurant Seat Detection"
-
-
-def coverage(points, person_boxes):
-    """取單一人體外框覆蓋座位 ROI 的最大比例, 非 IoU"""
-    x1, y1 = points[0] #左上角
-    x2, y2 = points[2] #右下角
-    area = (x2 - x1) * (y2 - y1)
-    best = 0.0
-    for px1, py1, px2, py2 in person_boxes:
-        # 重疊寬度乘以重疊高度, 不重疊時用 max 將負值歸零
-        overlap = max(0.0, min(x2, px2) - max(x1, px1)) * max(
-            0.0, min(y2, py2) - max(y1, py1)
-        )
-        # 分母是座位面積, 不是人體面積或聯集面積
-        # 多個人分別計算後取最大值, 不將不同人的重疊面積相加
-        best = max(best, overlap / area)
-    return best
-
-
-@dataclass
-class SeatState:
-    # occupied 是確認後的狀態: True 為占用, False 為空位, None 為尚未確認
-    occupied: bool | None = None
-    candidate: bool | None = None  # 當前正在累積時間的判斷結果
-    since: float = 0.0  # 此判斷開始連續成立的時間
-
-    def update(self, detected, now, occupy_seconds, empty_seconds):
-        # detected 表示這一張影格的覆蓋率是否達標
-        # 結果一旦反轉就重新計時, 未達秒數時保留先前確認的狀態
-        if self.candidate != detected:
-            self.candidate = detected
-            self.since = now
-        # 占用與空位採用不同等待時間, 降低路過或短暫漏判的影響
-        required = occupy_seconds if detected else empty_seconds
-        if now - self.since >= required:
-            self.occupied = detected
+TEMP_SEATS_PATH = Path(__file__).resolve().with_name("temp_seats.json")
+SNAPSHOT_INTERVAL = 0.5
+FIREBASE_INTERVAL = 1.0
+JOINT_MARKERS = (
+    (11, "L Hip", (0, 255, 255)),
+    (12, "R Hip", (0, 255, 255)),
+    (13, "L Knee", (0, 165, 255)),
+    (14, "R Knee", (0, 165, 255)),
+    (15, "L Ankle", (0, 0, 255)),
+    (16, "R Ankle", (0, 0, 255)),
+)
 
 
 def parse_args():
     # 直接執行時採用 default, 也能以命令列暫時覆寫辨識參數
-    # 例如: python main.py --overlap 0.5 --occupy-seconds 3
-    parser = argparse.ArgumentParser(description="使用已設定的座位 ROI 偵測占用狀態。")
-    parser.add_argument("--seats", type=Path,
-                        default=OUTPUT_PATH)
-    parser.add_argument("--model", default="yolov8n.pt", help="YOLO 偵測模型檔案")
+    # 例如: python main.py --no-firebase
+    parser = argparse.ArgumentParser(description="即時偵測椅子並判斷占用狀態。")
+    parser.add_argument("--seats", type=Path, help="使用固定座位設定檔並關閉即時椅子偵測")
+    parser.add_argument("--model", default="yolov8n-pose.pt", help="YOLO 姿勢模型檔案")
     parser.add_argument("--conf", type=float, default=0.4, help="人體偵測信心門檻")
-    parser.add_argument("--overlap", type=float, default=0.3, help="座位覆蓋率門檻，預設 0.3")
-    parser.add_argument("--occupy-seconds", type=float, default=2.0)
-    parser.add_argument("--empty-seconds", type=float, default=5.0)
+    parser.add_argument("--chair-model", default="yolov8n.pt", help="YOLO 椅子物件偵測模型檔案")
+    parser.add_argument("--chair-conf", type=float, default=0.35, help="椅子偵測信心門檻")
+    parser.add_argument("--occupy-seconds", type=float, default=5.0,
+                        help="確認坐姿占用所需秒數")
+    parser.add_argument("--empty-seconds", type=float, default=10.0,
+                        help="確認空位所需的連續無人秒數（預設 10）")
+    parser.add_argument("--movement-threshold", type=float, default=0.12,
+                        help="顯示 Moving 所需的中心位移與人體框高度比（預設 0.12）")
+    parser.add_argument("--no-firebase", action="store_true", help="只執行本機辨識")
     args = parser.parse_args()
-    # conf 是模型對人體偵測的信心, overlap 是人體對座位的覆蓋率
+    # conf 是模型對人體偵測的信心
     # 拒絕超出範圍的數值, 以及 NaN 或無限大
-    for name in ("conf", "overlap"):
-        value = getattr(args, name)
-        if not math.isfinite(value) or not 0 < value <= 1:
-            parser.error(f"--{name} 必須大於 0 且不超過 1。")
+    if not math.isfinite(args.conf) or not 0 < args.conf <= 1:
+        parser.error("--conf 必須大於 0 且不超過 1。")
+    if not math.isfinite(args.chair_conf) or not 0 < args.chair_conf <= 1:
+        parser.error("--chair-conf 必須大於 0 且不超過 1。")
+    if not math.isfinite(args.movement_threshold) or args.movement_threshold <= 0:
+        parser.error("--movement-threshold 必須是正數。")
     for name in ("occupy_seconds", "empty_seconds"):
         value = getattr(args, name)
         if not math.isfinite(value) or value < 0:
@@ -82,12 +63,8 @@ def parse_args():
     return args
 
 
-def main():
-    # 1. 先讀取並驗證座位設定, 有問題時不載入模型或開啟相機
-    args = parse_args()
-    if not args.seats.is_file():
-        raise ValueError("找不到座位設定檔，請先執行 python seat_selector.py 並按 S 儲存。")
-    config = json.loads(args.seats.read_text(encoding="utf-8"))
+def load_fixed_config(path):
+    config = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(config, dict) or config.get("version") != 1:
         raise ValueError("不支援的座位設定格式，請用 seat_selector.py 重新設定。")
     # 沿用框選時記錄的解析度, 讓像素座標能對上實際影像
@@ -95,53 +72,182 @@ def main():
     width, height = size["width"], size["height"]
     if type(width) is not int or type(height) is not int or min(width, height) <= 0:
         raise ValueError("座位設定中的解析度必須是正整數。")
-    seats = load_seats(args.seats, width, height)
-    if not seats:
-        raise ValueError("尚未設定座位，請先執行 python seat_selector.py，框選後按 S 儲存。")
+    return config, load_seats(path, width, height), width, height
 
-    # 2. 座位設定有效後才載入 YOLO, 此處使用物件偵測而非姿勢模型
+
+def connect_firebase():
+    try:
+        import firebase_sync
+    except ModuleNotFoundError as exc:
+        if exc.name != "firebase_admin":
+            raise
+        print("未安裝 firebase-admin，使用本機辨識。")
+        return None, None
+    try:
+        return firebase_sync, firebase_sync.init_firebase()
+    except FileNotFoundError:
+        print("找不到 Firebase 憑證，使用本機辨識。")
+        return None, None
+
+
+def write_temp_seats(snapshot):
+    pending = TEMP_SEATS_PATH.with_suffix(".json.tmp")
+    pending.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    pending.replace(TEMP_SEATS_PATH)
+
+
+def main():
+    args = parse_args()
+    live = args.seats is None
+    if live:
+        live_seats = LiveSeats()
+    else:
+        config, fixed_seats, width, height = load_fixed_config(args.seats)
+        fixed_states = [SeatState() for _ in fixed_seats]
+    motion = PersonMotion(args.movement_threshold)
+
     from ultralytics import YOLO
 
     print(f"載入模型 {args.model}（首次使用且本機沒有檔案時，可能需要下載）。")
     model = YOLO(args.model)
-    if model.task != "detect" or model.names.get(0) != "person":
-        raise ValueError("請使用 class 0 為 person 的 YOLO 物件偵測模型，例如 yolov8n.pt。")
+    if model.task != "pose" or model.names.get(0) != "person":
+        raise ValueError("請使用 class 0 為 person 的 YOLO 姿勢模型，例如 yolov8n-pose.pt。")
+    if live:
+        print(f"載入椅子偵測模型 {args.chair_model}（首次使用且本機沒有檔案時，可能需要下載）。")
+        chair_model = YOLO(args.chair_model)
+        if chair_model.task != "detect":
+            raise ValueError("請使用支援 chair 類別的 YOLO 物件偵測模型，例如 yolov8n.pt。")
+        chair_class = next(
+            (class_id for class_id, name in chair_model.names.items() if name == "chair"), None
+        )
+        if chair_class is None:
+            raise ValueError("椅子偵測模型缺少 chair 類別。")
+    firebase, rest = (None, None) if args.no_firebase else connect_firebase()
+    stable_seats = StableSeats() if live and firebase else None
+    session_id = uuid4().hex
+    published = {}
+    fixed_published = False
+    latest_snapshot = saved_snapshot = None
+    last_snapshot_at = last_sync_at = -math.inf
+
     # 3. 透過 Windows DirectShow 開啟與框選工具相同編號的相機
     cap = cv2.VideoCapture(CAMERA_ID, cv2.CAP_DSHOW)
     try:
         if not cap.isOpened():
             raise RuntimeError(f"無法開啟相機 {CAMERA_ID}，請修改 seat_selector.py 的 CAMERA_ID 後重試。")
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-        # 每個座位各自持有狀態和計時器, 不共用同一個 SeatState 物件
-        states = [SeatState() for _ in seats]
+        if not live:
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+            if firebase:
+                firebase.upload_seats(rest, config)
+                fixed_published = True
         cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
-        print(f"已載入 {len(seats)} 個座位；請確認機位與框選時一致。")
-        print(f"座位覆蓋率門檻 {args.overlap:.0%}；連續有人 {args.occupy_seconds:g} 秒占用，")
-        print(f"連續無人 {args.empty_seconds:g} 秒空位。按 Q / Esc 或關閉視窗結束。")
+        print("即時椅子偵測" if live else f"已載入 {len(fixed_seats)} 個固定座位。")
+        occupy_rule = f"坐姿持續 {args.occupy_seconds:g} 秒" if args.occupy_seconds else "偵測到坐姿立即"
+        print(f"座位內{occupy_rule}判為占用，連續無人 {args.empty_seconds:g} 秒判為空位。")
+        print("按 Q / Esc 或關閉視窗結束。")
         while True:
             # 4. 逐張讀取影格, 讀取失敗就停止, 不把斷線當作空位
             ok, frame = cap.read()
             if not ok or frame is None:
                 raise RuntimeError("無法讀取相機影格，已停止辨識；請確認 Iriun 連線。")
-            if frame.shape[:2] != (height, width):
+            if live:
+                height, width = frame.shape[:2]
+            elif frame.shape[:2] != (height, width):
                 raise ValueError("實際相機解析度與座位設定不符，請以相同解析度重新框選。")
-            # 5. 在完整畫面偵測人, classes=[0] 限定 person 類別
+            # 5. 在完整畫面偵測人體與姿勢, classes=[0] 限定 person 類別
             # 回傳結果是清單, 單張畫面取第 0 筆
             result = model(frame, classes=[0], conf=args.conf, verbose=False)[0]
             # xyxy 為 [左, 上, 右, 下], 轉到 CPU 後再轉成 Python 清單
             boxes = [] if result.boxes is None else result.boxes.xyxy.cpu().tolist()
+            keypoints = ( # 關節點座標, 轉到 CPU 後再轉成 Python 清單
+                []
+                if result.keypoints is None or result.keypoints.xy is None
+                else result.keypoints.xy.cpu().tolist()
+            )
+            confidences = (
+                None
+                if result.keypoints is None or result.keypoints.conf is None
+                else result.keypoints.conf.cpu().tolist()
+            )
             now = time.monotonic()
-            # 細藍框是模型偵測的人體外框, 僅供檢查偵測是否正確
-            for box in boxes:
-                x1, y1, x2, y2 = map(int, box)
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (255, 160, 0), 1)
+            if live:
+                chair_result = chair_model(
+                    frame, classes=[chair_class], conf=args.chair_conf, verbose=False
+                )[0]
+                chair_boxes = [] if chair_result.boxes is None else chair_result.boxes.xyxy.cpu().tolist()
+                live_seats.update_boxes(chair_boxes, now, width, height)
+                seats = [seat.as_seat() for seat in live_seats.seats]
+            else:
+                seats = fixed_seats
+            moving = motion.update(boxes, now)
+            seat_observations, seated = evaluate_seat_occupancy(
+                seats, boxes, keypoints, confidences,
+            )
+            if live:
+                active = live_seats.update_occupancy(
+                    seat_observations, now, args.occupy_seconds, args.empty_seconds,
+                )
+                seat_rows = [(seat.as_seat(), seat.state, detected) for seat, detected in active]
+                latest_snapshot = {
+                    "version": 1,
+                    "image_size": {"width": width, "height": height},
+                    "seats": [
+                        {**seat, "status": "checking" if state.occupied is None else state.occupied}
+                        for seat, state, _ in seat_rows
+                    ],
+                }
+                if latest_snapshot != saved_snapshot and now - last_snapshot_at >= SNAPSHOT_INTERVAL:
+                    write_temp_seats(latest_snapshot)
+                    saved_snapshot = latest_snapshot
+                    last_snapshot_at = now
+                if stable_seats is not None:
+                    stable_seats.update(active, now)
+                    if now - last_sync_at >= FIREBASE_INTERVAL:
+                        published = firebase.sync_live_seats(
+                            rest, session_id, stable_seats.snapshot(), published,
+                        )
+                        last_sync_at = now
+            else:
+                seat_rows = list(zip(seats, fixed_states, seat_observations))
+                for seat, state, detected in seat_rows:
+                    state.update(detected, now, args.occupy_seconds, args.empty_seconds)
+                    if firebase:
+                        status = "checking" if state.occupied is None else state.occupied
+                        firebase.update_status(seat["id"], status)
 
-            for seat, state in zip(seats, states):
-                # 6. zip 將seats跟states打包成tuple, 分別計算覆蓋率並更新計時
-                ratio = coverage(seat["points"], boxes)
-                state.update(ratio >= args.overlap, now,
-                             args.occupy_seconds, args.empty_seconds)
+            # 藍框為偵測到坐姿的人，灰框為其餘人。
+            for box, is_seated, is_moving in zip(boxes, seated, moving):
+                x1, y1, x2, y2 = map(int, box)
+                color = (255, 160, 0) if is_seated else (160, 160, 160)
+                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2 if is_seated else 1)
+                label = "Sit" if is_seated else ("Moving" if is_moving else "Person")
+                cv2.putText(frame, label, (x1, max(12, y1 - 4)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1)
+
+            for person_index, person_keypoints in enumerate(keypoints):
+                person_confidences = (
+                    confidences[person_index]
+                    if confidences is not None and person_index < len(confidences)
+                    else None
+                )
+                for joint_index, label, color in JOINT_MARKERS:
+                    if joint_index >= len(person_keypoints):
+                        continue
+                    if person_confidences is not None and (
+                        joint_index >= len(person_confidences)
+                        or person_confidences[joint_index] < KPT_CONF_TH
+                    ):
+                        continue
+                    x, y = person_keypoints[joint_index]
+                    point = (round(float(x)), round(float(y)))
+                    cv2.circle(frame, point, 5, color, -1)
+                    cv2.putText(
+                        frame, label, (point[0] + 5, point[1] - 5),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1,
+                    )
+
+            for seat, state, detected in seat_rows:
                 # 顯示確認後的狀態: 黃色待確認, 紅色占用, 綠色空位
                 if state.occupied is None:
                     label, color = "Checking", (0, 200, 255)
@@ -152,26 +258,22 @@ def main():
                 x1, y1 = seat["points"][0]
                 x2, y2 = seat["points"][2]
                 cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-                text = f"{seat['id']}: {label} {ratio:.0%}"
+                observation = "Seated" if detected is True else ""
+                if detected is None:
+                    observation = "Checking area"
+                text = f"{seat['id']}: {label} {observation}".rstrip()
                 # 若當前結果與確認狀態不同, 額外顯示目標狀態與已等待秒數
-                if state.candidate != state.occupied:
+                if state.candidate is not None and state.candidate != state.occupied:
                     target = "Occupied" if state.candidate else "Available"
                     text += f" -> {target} {now - state.since:.1f}s"
                 cv2.putText(frame, text, (x1, max(18, y1 - 6)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1)
 
             # 7. 只把確認為 False 的座位計入空位, None 不算空位
-            # 同一人體可能覆蓋多個 ROI, 所以占用座位數不等於人數
-            available = 0
-            for state in states:
-                if state.occupied is False:
-                    available += 1
-            occupied = 0
-            for state in states:
-                if state.occupied is True:
-                    occupied += 1
-            unknown = len(seats) - available - occupied
-            cv2.putText(frame, f"Available: {available}/{len(seats)}  Occupied: {occupied}  Checking: {unknown}",
+            available = sum(state.occupied is False for _, state, _ in seat_rows)
+            occupied = sum(state.occupied is True for _, state, _ in seat_rows)
+            unknown = len(seat_rows) - available - occupied
+            cv2.putText(frame, f"Available: {available}/{len(seat_rows)}  Occupied: {occupied}  Checking: {unknown}",
                         (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 2)
             # 8. 顯示結果並處理鍵盤和視窗事件, Q 或 Esc 結束
             cv2.imshow(WINDOW, frame)
@@ -182,6 +284,15 @@ def main():
         # 即使讀取或辨識發生例外, 也會釋放相機並關閉視窗
         cap.release()
         cv2.destroyAllWindows()
+        if live:
+            try:
+                if latest_snapshot != saved_snapshot:
+                    write_temp_seats(latest_snapshot)
+            finally:
+                if firebase and published:
+                    firebase.sync_live_seats(rest, session_id, [], published)
+        elif fixed_published:
+            firebase.reset_all([seat["id"] for seat in fixed_seats])
 
 
 if __name__ == "__main__":
