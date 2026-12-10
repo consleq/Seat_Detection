@@ -340,6 +340,7 @@ def verify_zero_overlap(out_tables: list[dict], out_seats: list[dict], chair_w: 
 
 def upload_mvp_layout(restaurant_id: str, config: dict) -> None:
     """將鎖定好的桌子與座位一次寫入 Firestore，並清除舊的殘留座位。"""
+    import time
     import firebase_sync
 
     rest = firebase_sync.init_firebase(restaurant_id=restaurant_id)
@@ -350,6 +351,8 @@ def upload_mvp_layout(restaurant_id: str, config: dict) -> None:
     rest.set({
         "tables": config["tables"],
         "auto_tables": [],
+        "image_size": config["image_size"],
+        "ref_updated_at": int(time.time()),
         "camera_status": None,
         "last_heartbeat": None,
     }, merge=True)
@@ -373,6 +376,7 @@ def parse_args():
     parser.add_argument("--chair-conf", type=float, default=0.20, help="椅子偵測信心門檻")
     parser.add_argument("--table-conf", type=float, default=0.20, help="桌子偵測信心門檻")
     parser.add_argument("--output", type=Path, default=Path("mvp_seats.json"), help="輸出固定座位設定檔路徑")
+    parser.add_argument("--ref-image", type=Path, default=None, help="同步輸出空場基準照片（供網頁實景對照視窗顯示）")
     parser.add_argument("--upload", action="store_true", help="同步將鎖定格局寫入 Firestore")
     parser.add_argument("--restaurant-id", default="ui_dev", help="Firestore 餐廳文件 ID（預設 ui_dev）")
     return parser.parse_args()
@@ -393,6 +397,11 @@ def main() -> None:
         "seats": out_seats,
     }
     args.output.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if args.ref_image is not None:
+        args.ref_image.parent.mkdir(parents=True, exist_ok=True)
+        ok_jpg, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+        if ok_jpg:
+            args.ref_image.write_bytes(buf.tobytes())
     print(f"建圖完成：{args.output}（解析度 {img_w}x{img_h}，{len(out_tables)} 張桌、{len(out_seats)} 張椅，2D 重疊數={overlaps}）")
 
     if args.upload:

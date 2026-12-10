@@ -24,6 +24,7 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent
 UPLOAD_DIR = BASE_DIR / "temp_uploads"
 PREVIEW_FILE = UPLOAD_DIR / "preview.jpg"
+REF_IMAGE_FILE = UPLOAD_DIR / "reference_frame.jpg"
 MVP_SEATS_FILE = UPLOAD_DIR / "active_mvp_seats.json"
 MAIN_SCRIPT = BASE_DIR / "main.py"
 INIT_SCRIPT = BASE_DIR / "init_mvp_layout.py"
@@ -144,6 +145,8 @@ class DetectionManager:
                 str(chair_conf),
                 "--output",
                 str(MVP_SEATS_FILE),
+                "--ref-image",
+                str(REF_IMAGE_FILE),
                 "--upload",
                 "--restaurant-id",
                 restaurant_id,
@@ -226,6 +229,19 @@ class RunnerHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/api/status":
             self._send_json(200, MANAGER.status())
+            return
+        if parsed.path == "/api/reference.jpg":
+            if not REF_IMAGE_FILE.is_file():
+                self._send_json(404, {"error": "尚未產生空場基準圖。"})
+                return
+            data = REF_IMAGE_FILE.read_bytes()
+            self.send_response(200)
+            self._send_cors_headers()
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
             return
         if parsed.path == "/api/preview.mjpg":
             self.send_response(200)
