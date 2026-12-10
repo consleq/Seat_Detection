@@ -242,6 +242,13 @@ def build_2d_floorplan(tables: list[dict], chairs: list[dict], img_w: int, img_h
     out_seats = []
     seat_seq = 1
 
+    def clamp_box(raw_box):
+        bx1 = max(0, min(img_w - 2, round(raw_box[0])))
+        by1 = max(0, min(img_h - 2, round(raw_box[1])))
+        bx2 = max(bx1 + 1, min(img_w - 1, round(raw_box[2])))
+        by2 = max(by1 + 1, min(img_h - 1, round(raw_box[3])))
+        return bx1, by1, bx2, by2
+
     for t in tbl_nodes:
         tx = round(t["x"])
         ty = round(t["y"])
@@ -270,7 +277,7 @@ def build_2d_floorplan(tables: list[dict], chairs: list[dict], img_w: int, img_h
                 total_h = len(side_list) * chair_h + (len(side_list) - 1) * CHAIR_GAP
                 start_y = ty + (th - total_h) / 2.0
                 for idx, item in enumerate(side_list):
-                    bx1, by1, bx2, by2 = [round(v) for v in item["box"]]
+                    bx1, by1, bx2, by2 = clamp_box(item["box"])
                     sy = round(start_y + idx * (chair_h + CHAIR_GAP))
                     out_seats.append({
                         "id": f"S{seat_seq:02d}",
@@ -295,7 +302,7 @@ def build_2d_floorplan(tables: list[dict], chairs: list[dict], img_w: int, img_h
                 total_w = len(side_list) * chair_w + (len(side_list) - 1) * CHAIR_GAP
                 start_x = tx + (tw - total_w) / 2.0
                 for idx, item in enumerate(side_list):
-                    bx1, by1, bx2, by2 = [round(v) for v in item["box"]]
+                    bx1, by1, bx2, by2 = clamp_box(item["box"])
                     sx = round(start_x + idx * (chair_w + CHAIR_GAP))
                     out_seats.append({
                         "id": f"S{seat_seq:02d}",
