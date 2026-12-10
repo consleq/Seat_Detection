@@ -67,3 +67,12 @@ def sync_live_seats(rest, session_id, seats, previous):
             }, merge=True)
     batch.commit()
     return current
+
+
+def update_heartbeat(rest, status="online"):
+    """寫入偵測端在線狀態與伺服器時間戳（供網頁判斷離線逾時）。"""
+    rest.set({
+        "camera_status": status,
+        "last_heartbeat": firestore.SERVER_TIMESTAMP,
+    }, merge=True)
+
