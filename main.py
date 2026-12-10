@@ -144,10 +144,13 @@ def main():
 
     # 3. 開啟影片檔或透過 Windows DirectShow 開啟與框選工具相同編號的相機
     using_video = args.video is not None
+    video_frame_interval = 0.0
     if using_video:
         if not args.video.is_file():
             raise ValueError(f"找不到影片檔案：{args.video}")
         cap = cv2.VideoCapture(str(args.video))
+        src_fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+        video_frame_interval = 1.0 / src_fps if src_fps > 0 else (1.0 / 24.0)
     else:
         cap = cv2.VideoCapture(CAMERA_ID, cv2.CAP_DSHOW)
     try:
@@ -171,10 +174,16 @@ def main():
         occupy_rule = f"坐姿持續 {args.occupy_seconds:g} 秒" if args.occupy_seconds else "偵測到坐姿立即"
         print(f"座位內{occupy_rule}判為占用，連續無人 {args.empty_seconds:g} 秒判為空位。")
         print("按 Q / Esc 或關閉視窗結束。")
+        next_frame_at = time.monotonic()
         while True:
             if args.stop_file is not None and args.stop_file.exists():
                 print("收到停止訊號，正在優雅結束。")
                 break
+            if using_video and video_frame_interval > 0:
+                now_t = time.monotonic()
+                if now_t < next_frame_at:
+                    time.sleep(next_frame_at - now_t)
+                next_frame_at = max(next_frame_at + video_frame_interval, time.monotonic())
             # 4. 逐張讀取影格, 讀取失敗就停止, 不把斷線當作空位
             ok, frame = cap.read()
             if not ok or frame is None:
