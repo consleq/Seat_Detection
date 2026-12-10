@@ -131,6 +131,29 @@ def detect_empty_scene(frame, model_path: str, chair_conf: float, table_conf: fl
     return tables, chairs, img_w, img_h
 
 
+def _split_and_sort_by_axis(seats: list[dict], ref_cx: float, ref_cy: float, vertical: bool):
+    """依椅子群自身中心分出真實遠側（上排）與近側（下排），並嚴格由左至右排序，避免受桌框高度偏差造成跳號。"""
+    if len(seats) <= 1:
+        if vertical:
+            left = [s for s in seats if s["scx"] <= ref_cx]
+            right = [s for s in seats if s["scx"] > ref_cx]
+            return left, right
+        top = [s for s in seats if s["scy"] < ref_cy]
+        bot = [s for s in seats if s["scy"] >= ref_cy]
+        return top, bot
+
+    if vertical:
+        mx = sum(s["scx"] for s in seats) / len(seats)
+        left = sorted([s for s in seats if s["scx"] <= mx], key=lambda s: s["scy"])
+        right = sorted([s for s in seats if s["scx"] > mx], key=lambda s: s["scy"])
+        return left, right
+
+    my = sum(s["scy"] for s in seats) / len(seats)
+    top = sorted([s for s in seats if s["scy"] < my], key=lambda s: s["scx"])
+    bot = sorted([s for s in seats if s["scy"] >= my], key=lambda s: s["scx"])
+    return top, bot
+
+
 def build_2d_floorplan(tables: list[dict], chairs: list[dict], img_w: int, img_h: int):
     """將空場照片中的桌椅轉譯為零重疊、保留相對位置的 2D 平面圖資料。"""
     chair_w, chair_h = _chair_dims_for_count(len(chairs))
@@ -173,11 +196,12 @@ def build_2d_floorplan(tables: list[dict], chairs: list[dict], img_w: int, img_h
         t["id"] = f"T{idx}"
         t["label"] = f"T{idx}"
 
-    # 2. 依歸屬椅子數計算每張 2D 桌子的實際長寬與包圍盒（含椅子與走道留白）
+    # 2. 依歸屬椅子數與 PCA 主軸分側，計算每張 2D 桌子的實際長寬與包圍盒
     for t in tbl_nodes:
         if t["vertical"]:
-            t["left_seats"] = sorted([s for s in t["seats"] if s["scx"] <= t["cam_cx"]], key=lambda s: s["scy"])
-            t["right_seats"] = sorted([s for s in t["seats"] if s["scx"] > t["cam_cx"]], key=lambda s: s["scy"])
+            t["left_seats"], t["right_seats"] = _split_and_sort_by_axis(
+                t["seats"], t["cam_cx"], t["cam_cy"], vertical=True
+            )
             rows = max(2, len(t["left_seats"]), len(t["right_seats"]))
             t["w"] = TABLE_THICKNESS
             t["h"] = max(100, rows * (chair_h + CHAIR_GAP) + 12)
@@ -186,8 +210,9 @@ def build_2d_floorplan(tables: list[dict], chairs: list[dict], img_w: int, img_h
             t["pad_t"] = 0
             t["pad_b"] = 0
         else:
-            t["top_seats"] = sorted([s for s in t["seats"] if s["scy"] < t["cam_cy"]], key=lambda s: s["scx"])
-            t["bot_seats"] = sorted([s for s in t["seats"] if s["scy"] >= t["cam_cy"]], key=lambda s: s["scx"])
+            t["top_seats"], t["bot_seats"] = _split_and_sort_by_axis(
+                t["seats"], t["cam_cx"], t["cam_cy"], vertical=False
+            )
             cols = max(2, len(t["top_seats"]), len(t["bot_seats"]))
             t["w"] = max(110, cols * (chair_w + CHAIR_GAP) + 12)
             t["h"] = TABLE_THICKNESS
@@ -237,7 +262,12 @@ def build_2d_floorplan(tables: list[dict], chairs: list[dict], img_w: int, img_h
         if not moved:
             break
 
-    # 4. 依每桌最終位置等距排布椅子，輸出固定 seats 與 tables
+    # 4. 依最終 2D 平面位置（由上到下分排、同排由左到右）重新穩定編號 T1, T2, ...，確保圖面順序與編號一致
+    tbl_nodes.sort(key=lambda t: (round((t["y"] + t["h"] / 2.0) / 90.0), t["x"]))
+    for idx, t in enumerate(tbl_nodes, start=1):
+        t["id"] = f"T{idx}"
+        t["label"] = f"T{idx}"
+
     out_tables = []
     out_seats = []
     seat_seq = 1
