@@ -43,6 +43,25 @@ def _chair_dims_for_count(count: int) -> tuple[int, int]:
     return 52, 46
 
 
+def _capture_camera_frame(camera_id: int):
+    """直接從實體 Webcam（例如 Iriun）預熱並擷取一張空場基準影格，確保解析度與 main.py 100% 一致。"""
+    cap = cv2.VideoCapture(camera_id, cv2.CAP_DSHOW)
+    if not cap.isOpened():
+        raise RuntimeError(f"無法開啟相機 {camera_id}，請確認 Iriun 或 USB 攝影機已連線。")
+    try:
+        frame = None
+        # 丟棄前 15 幀讓相機自動曝光與白平衡穩定
+        for _ in range(15):
+            ok, f = cap.read()
+            if ok and f is not None:
+                frame = f
+        if frame is None:
+            raise RuntimeError(f"無法從相機 {camera_id} 讀取影格。")
+        return frame
+    finally:
+        cap.release()
+
+
 def _load_reference_frame(source: Path, frame_index: int = 0):
     if not source.is_file():
         raise FileNotFoundError(f"找不到來源檔案：{source}")
@@ -651,8 +670,12 @@ def upload_mvp_layout(restaurant_id: str, config: dict) -> None:
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="從單張空場圖或影片第 0 幀建立鎖定版 2D 座位配置。")
-    parser.add_argument("--source", type=Path, required=True, help="空場照片或測試影片路徑")
+    from seat_selector import CAMERA_ID
+
+    parser = argparse.ArgumentParser(description="從單張空場圖、影片第 0 幀或實體 Webcam 建立鎖定版 2D 座位配置。")
+    parser.add_argument("--source", type=Path, default=None, help="空場照片或測試影片路徑")
+    parser.add_argument("--camera", action="store_true", help="直接從實體 Webcam 擷取一張空場畫面建圖")
+    parser.add_argument("--camera-id", type=int, default=CAMERA_ID, help=f"搭配 --camera 使用的相機編號（預設 {CAMERA_ID}）")
     parser.add_argument("--frame-index", type=int, default=0, help="若為影片，擷取第幾幀作為空場基準（預設 0）")
     parser.add_argument("--model", default="yolov8m.pt", help="YOLO 偵測模型（預設 yolov8m.pt）")
     parser.add_argument("--chair-conf", type=float, default=0.20, help="椅子偵測信心門檻")
@@ -661,19 +684,27 @@ def parse_args():
     parser.add_argument("--ref-image", type=Path, default=None, help="同步輸出空場基準照片（供網頁實景對照視窗顯示）")
     parser.add_argument("--upload", action="store_true", help="同步將鎖定格局寫入 Firestore")
     parser.add_argument("--restaurant-id", default="ui_dev", help="Firestore 餐廳文件 ID（預設 ui_dev）")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not args.camera and args.source is None:
+        parser.error("請指定 --source <圖片或影片> 或加上 --camera 直接由鏡頭擷取。")
+    return args
 
 
 def main() -> None:
     args = parse_args()
-    frame = _load_reference_frame(args.source, args.frame_index)
+    if args.camera:
+        frame = _capture_camera_frame(args.camera_id)
+        source_name = f"camera_{args.camera_id}"
+    else:
+        frame = _load_reference_frame(args.source, args.frame_index)
+        source_name = str(args.source.name)
     tables, chairs, img_w, img_h = detect_empty_scene(frame, args.model, args.chair_conf, args.table_conf)
     out_tables, out_seats, chair_w, chair_h = build_2d_floorplan(tables, chairs, img_w, img_h)
     overlaps = verify_zero_overlap(out_tables, out_seats, chair_w, chair_h)
 
     config = {
         "version": 1,
-        "source": str(args.source.name),
+        "source": source_name,
         "image_size": {"width": img_w, "height": img_h},
         "tables": out_tables,
         "seats": out_seats,
