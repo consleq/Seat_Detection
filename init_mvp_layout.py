@@ -77,12 +77,58 @@ def _dedup_boxes(items: list[dict], iou_th: float) -> list[dict]:
     return kept
 
 
-def _is_valid_chair_box(b: list[float]) -> bool:
+def _is_valid_chair_box(b: list[float], img_w: int, img_h: int) -> bool:
+    """過濾過細長桌腳與極小遠景背景雜訊（寬度 < 2.8% 或高度 < 4% 視為無效遠景）。"""
     bw = b[2] - b[0]
     bh = b[3] - b[1]
-    if bw < 26 or bh < 26:
+    min_w = max(26.0, img_w * 0.028)
+    min_h = max(26.0, img_h * 0.040)
+    if bw < min_w or bh < min_h:
         return False
     return max(bw / bh, bh / bw) <= 3.2
+
+
+def _merge_fragmented_tables(tables: list[dict], img_w: int, img_h: int) -> list[dict]:
+    """將斜拍下被切碎的共線或重疊桌框自動合併為完整長桌，避免同一張桌被拆成多個殘桌。"""
+    if len(tables) <= 1:
+        return tables
+
+    boxes = [{"box": list(t["box"]), "conf": t["conf"]} for t in tables]
+    gap_x = max(24.0, img_w * 0.025)
+    merged = True
+    while merged:
+        merged = False
+        out: list[dict] = []
+        used = [False] * len(boxes)
+        for i in range(len(boxes)):
+            if used[i]:
+                continue
+            cur = boxes[i]
+            ax1, ay1, ax2, ay2 = cur["box"]
+            for j in range(i + 1, len(boxes)):
+                if used[j]:
+                    continue
+                bx1, by1, bx2, by2 = boxes[j]["box"]
+                iou = compute_iou([ax1, ay1, ax2, ay2], [bx1, by1, bx2, by2])
+                # 檢查是否交疊或屬於同一橫向延伸帶的緊鄰碎片
+                acy = (ay1 + ay2) / 2.0
+                bcy = (by1 + by2) / 2.0
+                min_h = min(ay2 - ay1, by2 - by1)
+                horiz_dist = max(0.0, max(ax1, bx1) - min(ax2, bx2))
+                same_band = abs(acy - bcy) <= max(36.0, min_h * 0.65)
+                should_merge = (iou >= 0.12) or (same_band and horiz_dist <= gap_x)
+                if should_merge:
+                    ax1 = min(ax1, bx1)
+                    ay1 = min(ay1, by1)
+                    ax2 = max(ax2, bx2)
+                    ay2 = max(ay2, by2)
+                    cur = {"box": [ax1, ay1, ax2, ay2], "conf": max(cur["conf"], boxes[j]["conf"])}
+                    used[j] = True
+                    merged = True
+            used[i] = True
+            out.append(cur)
+        boxes = out
+    return boxes
 
 
 def detect_empty_scene(frame, model_path: str, chair_conf: float, table_conf: float, use_enhanced: bool = True):
@@ -111,7 +157,7 @@ def detect_empty_scene(frame, model_path: str, chair_conf: float, table_conf: fl
             bw = b[2] - b[0]
             bh = b[3] - b[1]
             if cid == chair_cls and cf >= chair_conf:
-                if _is_valid_chair_box(b):
+                if _is_valid_chair_box(b, img_w, img_h):
                     raw_chairs.append({"box": b, "conf": float(cf)})
             elif table_cls is not None and cid == table_cls and cf >= table_conf:
                 if bw >= 80 and bh >= 22:
@@ -134,7 +180,7 @@ def detect_empty_scene(frame, model_path: str, chair_conf: float, table_conf: fl
             if rt.boxes is not None:
                 for b, cf in zip(rt.boxes.xyxy.cpu().tolist(), rt.boxes.conf.cpu().tolist()):
                     gb = [b[0] + tx1, b[1] + ty1, b[2] + tx1, b[3] + ty1]
-                    if _is_valid_chair_box(gb):
+                    if _is_valid_chair_box(gb, img_w, img_h):
                         raw_chairs.append({"box": gb, "conf": float(cf)})
 
     # 強化 2：YOLO-World 零樣本開放詞彙補漏（專門救回透明壓克力椅與高腳吧台椅）
@@ -148,13 +194,14 @@ def detect_empty_scene(frame, model_path: str, chair_conf: float, table_conf: fl
             wres = wmodel.predict(frame, conf=max(0.25, chair_conf), imgsz=imgsz, verbose=False)[0]
             if wres.boxes is not None:
                 for b, cf in zip(wres.boxes.xyxy.cpu().tolist(), wres.boxes.conf.cpu().tolist()):
-                    if _is_valid_chair_box(b):
+                    if _is_valid_chair_box(b, img_w, img_h):
                         raw_chairs.append({"box": b, "conf": float(cf)})
         except Exception as exc:
             print(f"[init_mvp_layout] 略過 YOLO-World 補漏：{exc}")
 
     chairs = _dedup_boxes(raw_chairs, iou_th=0.42)
     tables = _dedup_boxes(raw_tables, iou_th=0.30)
+    tables = _merge_fragmented_tables(tables, img_w, img_h)
 
     # 若畫面未偵測到桌子，以全場單一虛擬桌群組作為保底
     if not tables and chairs:
@@ -194,46 +241,72 @@ def _split_and_sort_by_axis(seats: list[dict], ref_cx: float, ref_cy: float, ver
 
 
 def build_2d_floorplan(tables: list[dict], chairs: list[dict], img_w: int, img_h: int):
-    """將空場照片中的桌椅轉譯為零重疊、保留相對位置的 2D 平面圖資料。"""
+    """將空場照片中的桌椅轉譯為零重疊、具透視景深補償的 2D 平面圖資料。"""
     chair_w, chair_h = _chair_dims_for_count(len(chairs))
 
-    # 1. 建立桌子物件並將每張椅子歸屬至最近桌子
+    # 1. 建立桌子物件，改以地板接地點（底部偏中心）歸屬椅子，降低立體高度造成的偏移
     tbl_nodes = []
     for t in tables:
         x1, y1, x2, y2 = t["box"]
         cx = (x1 + x2) / 2.0
-        cy = (y1 + y2) / 2.0
+        # 桌子接地點偏向底緣（65% 高度）
+        gy = y1 + (y2 - y1) * 0.65
         bw = x2 - x1
         bh = y2 - y1
-        # 若桌子貼近畫面右邊界且形狀偏縱向，判為右側直向桌（椅子靠左側排列）
         is_vertical = (x2 >= img_w * 0.92) and (bh >= bw * 0.85)
-        # 依照片相對位置等比例映射至 2D 畫布中心
-        stage_cx = SAFE_X_MIN + 70 + (cx / img_w) * (SAFE_X_MAX - SAFE_X_MIN - 140)
-        stage_cy = SAFE_Y_MIN + 50 + (cy / img_h) * (SAFE_Y_MAX - SAFE_Y_MIN - 100)
         tbl_nodes.append({
             "id": t["id"],
             "label": t["id"],
             "cam_box": t["box"],
             "cam_cx": cx,
-            "cam_cy": cy,
+            "cam_cy": gy,
             "vertical": is_vertical,
-            "cx": stage_cx,
-            "cy": stage_cy,
+            "cx": 0.0,
+            "cy": 0.0,
             "seats": [],
         })
 
     for ch in chairs:
         bx1, by1, bx2, by2 = ch["box"]
+        # 幾何升級 1：取椅腳地板接地點 (cx, y2) 而非框中心，並記錄椅框高度供景深反推
         scx = (bx1 + bx2) / 2.0
-        scy = (by1 + by2) / 2.0
+        scy = float(by2)
+        sbh = max(24.0, float(by2 - by1))
         best_tbl = min(tbl_nodes, key=lambda t: math.hypot(scx - t["cam_cx"], scy - t["cam_cy"]))
-        best_tbl["seats"].append({"box": ch["box"], "scx": scx, "scy": scy})
+        best_tbl["seats"].append({"box": ch["box"], "scx": scx, "scy": scy, "bh": sbh})
 
     # 移除沒有任何椅子歸屬的零散遠景桌框
     tbl_nodes = [t for t in tbl_nodes if t["seats"]]
-    for idx, t in enumerate(tbl_nodes, start=1):
-        t["id"] = f"T{idx}"
-        t["label"] = f"T{idx}"
+
+    # 幾何升級 2：單目椅高反推相對景深（近大遠小補償），展開遠景壓縮與角落梯形收斂
+    for t in tbl_nodes:
+        hs = sorted(s["bh"] for s in t["seats"])
+        med_h = hs[len(hs) // 2]
+        # 高度越小代表離鏡頭越遠（front_score 越小越遠、越大越近）
+        t["front_raw"] = med_h
+        t["ground_y"] = sum(s["scy"] for s in t["seats"]) / len(t["seats"])
+        t["ground_x"] = sum(s["scx"] for s in t["seats"]) / len(t["seats"])
+
+    min_f = min(t["front_raw"] for t in tbl_nodes)
+    max_f = max(t["front_raw"] for t in tbl_nodes)
+    span_f = max(1.0, max_f - min_f)
+    min_gy = min(t["ground_y"] for t in tbl_nodes)
+    max_gy = max(t["ground_y"] for t in tbl_nodes)
+    span_gy = max(1.0, max_gy - min_gy)
+
+    for t in tbl_nodes:
+        depth_front = (t["front_raw"] - min_f) / span_f if len(tbl_nodes) > 1 else 0.5
+        y_front = (t["ground_y"] - min_gy) / span_gy if len(tbl_nodes) > 1 else 0.5
+        # 混合 60% 椅高景深 + 40% 地板 Y 位置，避免單桌遮擋導致極端跳位
+        front_ratio = 0.60 * depth_front + 0.40 * y_front
+
+        # 遠端梯形橫向展開補償（越遠離鏡頭的桌子越往外展開回真實寬度）
+        x_offset_norm = (t["ground_x"] - img_w / 2.0) / (img_w / 2.0)
+        unwarped_x_norm = max(-1.0, min(1.0, x_offset_norm * (1.0 + 0.35 * (1.0 - front_ratio))))
+        stage_x_ratio = (unwarped_x_norm + 1.0) / 2.0
+
+        t["cx"] = SAFE_X_MIN + 80 + stage_x_ratio * (SAFE_X_MAX - SAFE_X_MIN - 160)
+        t["cy"] = SAFE_Y_MIN + 56 + front_ratio * (SAFE_Y_MAX - SAFE_Y_MIN - 112)
 
     # 2. 依歸屬椅子數與 PCA 主軸分側，計算每張 2D 桌子的實際長寬與包圍盒
     for t in tbl_nodes:
