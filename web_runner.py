@@ -26,6 +26,7 @@ UPLOAD_DIR = BASE_DIR / "temp_uploads"
 PREVIEW_FILE = UPLOAD_DIR / "preview.jpg"
 REF_IMAGE_FILE = UPLOAD_DIR / "reference_frame.jpg"
 MVP_SEATS_FILE = UPLOAD_DIR / "active_mvp_seats.json"
+DEFAULT_SEATS_FILE = BASE_DIR / "mvp_seats.json"
 MAIN_SCRIPT = BASE_DIR / "main.py"
 INIT_SCRIPT = BASE_DIR / "init_mvp_layout.py"
 HOST = "127.0.0.1"
@@ -122,6 +123,7 @@ class DetectionManager:
         chair_conf: float = 0.25,
         loop: bool = True,
         headless: bool = False,
+        reinit: bool = False,
     ) -> dict[str, object]:
         # 若已有進行中的辨識，先優雅停止
         self.stop()
@@ -132,39 +134,69 @@ class DetectionManager:
             if stop_file.exists():
                 stop_file.unlink()
 
-            # 階段 1：先從影片第 0 幀空場畫面一次鎖定 2D 桌椅佈局並上傳 Firestore
-            chair_model = str(BASE_DIR / "yolov8m.pt") if (BASE_DIR / "yolov8m.pt").is_file() else "yolov8n.pt"
-            init_cmd = [
-                sys.executable,
-                str(INIT_SCRIPT),
-                "--source",
-                str(video_path),
-                "--model",
-                chair_model,
-                "--chair-conf",
-                str(chair_conf),
-                "--output",
-                str(MVP_SEATS_FILE),
-                "--ref-image",
-                str(REF_IMAGE_FILE),
-                "--upload",
-                "--restaurant-id",
-                restaurant_id,
-            ]
-            print(f"[web_runner] 空場單幀建圖：{' '.join(init_cmd)}")
-            init_res = subprocess.run(init_cmd, cwd=str(BASE_DIR), capture_output=True, text=True)
-            if init_res.returncode != 0:
-                err_msg = (init_res.stderr or init_res.stdout or "空場建圖失敗").strip()
-                self._last_error = f"空場單幀建圖失敗：{err_msg[:180]}"
-                return self._status_dict_locked()
-            print(init_res.stdout.strip())
+            # 決定沿用既有固定座位檔（保留網頁微調好的 2D 排版與座號），或重新執行空場建圖
+            seats_file: Path | None = None
+            if not reinit:
+                for candidate in (MVP_SEATS_FILE, DEFAULT_SEATS_FILE):
+                    if candidate.is_file():
+                        seats_file = candidate
+                        break
 
-            # 階段 2：以固定座位模式啟動 main.py，僅更新占用狀態（0 跳動、0 重疊）
+            # 若影片解析度與既有座位檔不符，仍需重新建圖避免 main.py 解析度報錯
+            if seats_file is not None:
+                try:
+                    import cv2
+
+                    cfg = json.loads(seats_file.read_text(encoding="utf-8"))
+                    cfg_w = cfg.get("image_size", {}).get("width")
+                    cfg_h = cfg.get("image_size", {}).get("height")
+                    cap_chk = cv2.VideoCapture(str(video_path))
+                    vid_w = int(cap_chk.get(cv2.CAP_PROP_FRAME_WIDTH))
+                    vid_h = int(cap_chk.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                    cap_chk.release()
+                    if (vid_w, vid_h) != (cfg_w, cfg_h):
+                        print(f"[web_runner] 影片解析度 {vid_w}x{vid_h} 與既有設定 {cfg_w}x{cfg_h} 不符，自動重新建圖。")
+                        seats_file = None
+                except Exception:
+                    seats_file = None
+
+            if seats_file is None:
+                # 階段 1：從影片第 0 幀空場畫面一次鎖定 2D 桌椅佈局並上傳 Firestore
+                chair_model = str(BASE_DIR / "yolov8m.pt") if (BASE_DIR / "yolov8m.pt").is_file() else "yolov8n.pt"
+                init_cmd = [
+                    sys.executable,
+                    str(INIT_SCRIPT),
+                    "--source",
+                    str(video_path),
+                    "--model",
+                    chair_model,
+                    "--chair-conf",
+                    str(chair_conf),
+                    "--output",
+                    str(MVP_SEATS_FILE),
+                    "--ref-image",
+                    str(REF_IMAGE_FILE),
+                    "--upload",
+                    "--restaurant-id",
+                    restaurant_id,
+                ]
+                print(f"[web_runner] 空場單幀建圖：{' '.join(init_cmd)}")
+                init_res = subprocess.run(init_cmd, cwd=str(BASE_DIR), capture_output=True, text=True)
+                if init_res.returncode != 0:
+                    err_msg = (init_res.stderr or init_res.stdout or "空場建圖失敗").strip()
+                    self._last_error = f"空場單幀建圖失敗：{err_msg[:180]}"
+                    return self._status_dict_locked()
+                print(init_res.stdout.strip())
+                seats_file = MVP_SEATS_FILE
+            else:
+                print(f"[web_runner] 保留既有雲端 2D 排版與座號，沿用固定座位檔：{seats_file.name}")
+
+            # 階段 2：以固定座位模式啟動 main.py，僅更新占用狀態（不覆寫已儲存之 2D layout 與 label）
             cmd = [
                 sys.executable,
                 str(MAIN_SCRIPT),
                 "--seats",
-                str(MVP_SEATS_FILE),
+                str(seats_file),
                 "--video",
                 str(video_path),
                 "--restaurant-id",
@@ -285,6 +317,7 @@ class RunnerHandler(BaseHTTPRequestHandler):
             restaurant_id = (params.get("restaurant_id") or ["ui_dev"])[0].strip() or "ui_dev"
             loop = (params.get("loop") or ["1"])[0] != "0"
             headless = (params.get("headless") or ["0"])[0] == "1"
+            reinit = (params.get("reinit") or ["0"])[0] == "1"
             try:
                 chair_conf = float((params.get("chair_conf") or ["0.20"])[0])
                 if not 0 < chair_conf <= 1:
@@ -321,6 +354,7 @@ class RunnerHandler(BaseHTTPRequestHandler):
                 chair_conf=chair_conf,
                 loop=loop,
                 headless=headless,
+                reinit=reinit,
             )
             self._send_json(200, status)
             return
