@@ -32,6 +32,7 @@ INIT_SCRIPT = BASE_DIR / "init_mvp_layout.py"
 HOST = "127.0.0.1"
 PORT = 8001
 MAX_UPLOAD_BYTES = 300 * 1024 * 1024  # 300 MB
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
 
 class DetectionManager:
@@ -220,6 +221,52 @@ class DetectionManager:
             self._last_error = None
             return self._status_dict_locked()
 
+    def build_from_image(
+        self,
+        image_path: Path,
+        display_name: str,
+        restaurant_id: str,
+        chair_conf: float = 0.20,
+    ) -> dict[str, object]:
+        """針對單張空場照片執行一次建圖並同步至 Firestore（供快速測試不同場地圖）。"""
+        self.stop()
+        with self._lock:
+            UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+            chair_model = str(BASE_DIR / "yolov8m.pt") if (BASE_DIR / "yolov8m.pt").is_file() else "yolov8n.pt"
+            init_cmd = [
+                sys.executable,
+                str(INIT_SCRIPT),
+                "--source",
+                str(image_path),
+                "--model",
+                chair_model,
+                "--chair-conf",
+                str(chair_conf),
+                "--output",
+                str(MVP_SEATS_FILE),
+                "--ref-image",
+                str(REF_IMAGE_FILE),
+                "--upload",
+                "--restaurant-id",
+                restaurant_id,
+            ]
+            print(f"[web_runner] 單圖建圖測試：{' '.join(init_cmd)}")
+            init_res = subprocess.run(init_cmd, cwd=str(BASE_DIR), capture_output=True, text=True)
+            if init_res.returncode != 0:
+                err_msg = (init_res.stderr or init_res.stdout or "單圖建圖失敗").strip()
+                self._last_error = f"單圖建圖失敗：{err_msg[:180]}"
+                return self._status_dict_locked()
+            summary = "｜".join(line.strip() for line in init_res.stdout.splitlines() if line.strip())
+            print(summary)
+            self._last_error = None
+            return {
+                **self._status_dict_locked(),
+                "image_loaded": True,
+                "filename": display_name,
+                "restaurant_id": restaurant_id,
+                "summary": summary,
+            }
+
 
 MANAGER = DetectionManager()
 
@@ -347,15 +394,23 @@ class RunnerHandler(BaseHTTPRequestHandler):
                     fh.write(chunk)
                     remaining -= len(chunk)
 
-            status = MANAGER.start_video(
-                video_path=saved_path,
-                display_name=safe_name,
-                restaurant_id=restaurant_id,
-                chair_conf=chair_conf,
-                loop=loop,
-                headless=headless,
-                reinit=reinit,
-            )
+            if saved_path.suffix.lower() in IMAGE_EXTS:
+                status = MANAGER.build_from_image(
+                    image_path=saved_path,
+                    display_name=safe_name,
+                    restaurant_id=restaurant_id,
+                    chair_conf=chair_conf,
+                )
+            else:
+                status = MANAGER.start_video(
+                    video_path=saved_path,
+                    display_name=safe_name,
+                    restaurant_id=restaurant_id,
+                    chair_conf=chair_conf,
+                    loop=loop,
+                    headless=headless,
+                    reinit=reinit,
+                )
             self._send_json(200, status)
             return
 

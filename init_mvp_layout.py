@@ -26,12 +26,12 @@ from pose_seat_detection import compute_iou
 # 對應前端 Seat_Detection_Web 2D 畫布尺寸（880 x 560，扣除頂部與底部標示區）
 STAGE_W = 880
 STAGE_H = 560
-SAFE_X_MIN = 64
-SAFE_X_MAX = 816
-SAFE_Y_MIN = 84
-SAFE_Y_MAX = 476
+SAFE_X_MIN = 44
+SAFE_X_MAX = 836
+SAFE_Y_MIN = 70
+SAFE_Y_MAX = 490
 CHAIR_GAP = 6
-TABLE_THICKNESS = 44
+TABLE_THICKNESS = 40
 
 
 def _chair_dims_for_count(count: int) -> tuple[int, int]:
@@ -77,8 +77,16 @@ def _dedup_boxes(items: list[dict], iou_th: float) -> list[dict]:
     return kept
 
 
-def detect_empty_scene(frame, model_path: str, chair_conf: float, table_conf: float):
-    """在單張空場畫面執行一次高解析度 YOLO 推論，回傳去重後的桌椅清單。"""
+def _is_valid_chair_box(b: list[float]) -> bool:
+    bw = b[2] - b[0]
+    bh = b[3] - b[1]
+    if bw < 26 or bh < 26:
+        return False
+    return max(bw / bh, bh / bw) <= 3.2
+
+
+def detect_empty_scene(frame, model_path: str, chair_conf: float, table_conf: float, use_enhanced: bool = True):
+    """在單張空場畫面執行一次高解析度 YOLO 推論（含 2x2 切片與 YOLO-World 透明椅補漏），回傳去重後的桌椅清單。"""
     img_h, img_w = frame.shape[:2]
     imgsz = 1280 if torch.cuda.is_available() else 640
     model = YOLO(model_path)
@@ -103,16 +111,47 @@ def detect_empty_scene(frame, model_path: str, chair_conf: float, table_conf: fl
             bw = b[2] - b[0]
             bh = b[3] - b[1]
             if cid == chair_cls and cf >= chair_conf:
-                # 過濾極細長桌腳或極扁雜訊框
-                if bw < 26 or bh < 26:
-                    continue
-                if max(bw / bh, bh / bw) > 3.2:
-                    continue
-                raw_chairs.append({"box": b, "conf": float(cf)})
+                if _is_valid_chair_box(b):
+                    raw_chairs.append({"box": b, "conf": float(cf)})
             elif table_cls is not None and cid == table_cls and cf >= table_conf:
-                if bw < 80 or bh < 22:
-                    continue
-                raw_tables.append({"box": b, "conf": float(cf)})
+                if bw >= 80 and bh >= 22:
+                    raw_tables.append({"box": b, "conf": float(cf)})
+
+    # 強化 1：2 x 2 重疊切片放大推論，救回中遠景與邊角小椅子（僅執行於第 0 幀一次）
+    if use_enhanced and min(img_w, img_h) >= 480:
+        ov_x = int(img_w * 0.15)
+        ov_y = int(img_h * 0.15)
+        tiles = (
+            (0, 0, img_w // 2 + ov_x, img_h // 2 + ov_y),
+            (img_w // 2 - ov_x, 0, img_w, img_h // 2 + ov_y),
+            (0, img_h // 2 - ov_y, img_w // 2 + ov_x, img_h),
+            (img_w // 2 - ov_x, img_h // 2 - ov_y, img_w, img_h),
+        )
+        tile_imgsz = 960 if torch.cuda.is_available() else 640
+        for tx1, ty1, tx2, ty2 in tiles:
+            crop = frame[ty1:ty2, tx1:tx2]
+            rt = model(crop, classes=[chair_cls], conf=chair_conf, imgsz=tile_imgsz, verbose=False)[0]
+            if rt.boxes is not None:
+                for b, cf in zip(rt.boxes.xyxy.cpu().tolist(), rt.boxes.conf.cpu().tolist()):
+                    gb = [b[0] + tx1, b[1] + ty1, b[2] + tx1, b[3] + ty1]
+                    if _is_valid_chair_box(gb):
+                        raw_chairs.append({"box": gb, "conf": float(cf)})
+
+    # 強化 2：YOLO-World 零樣本開放詞彙補漏（專門救回透明壓克力椅與高腳吧台椅）
+    world_weights = Path(__file__).resolve().with_name("yolov8s-worldv2.pt")
+    if use_enhanced and world_weights.is_file():
+        try:
+            from ultralytics import YOLOWorld
+
+            wmodel = YOLOWorld(str(world_weights))
+            wmodel.set_classes(["chair", "transparent chair", "plastic chair", "dining chair", "bar stool"])
+            wres = wmodel.predict(frame, conf=max(0.25, chair_conf), imgsz=imgsz, verbose=False)[0]
+            if wres.boxes is not None:
+                for b, cf in zip(wres.boxes.xyxy.cpu().tolist(), wres.boxes.conf.cpu().tolist()):
+                    if _is_valid_chair_box(b):
+                        raw_chairs.append({"box": b, "conf": float(cf)})
+        except Exception as exc:
+            print(f"[init_mvp_layout] 略過 YOLO-World 補漏：{exc}")
 
     chairs = _dedup_boxes(raw_chairs, iou_th=0.42)
     tables = _dedup_boxes(raw_tables, iou_th=0.30)
@@ -224,9 +263,9 @@ def build_2d_floorplan(tables: list[dict], chairs: list[dict], img_w: int, img_h
         t["x"] = max(SAFE_X_MIN + t["pad_l"], min(SAFE_X_MAX - t["w"] - t["pad_r"], t["cx"] - t["w"] / 2.0))
         t["y"] = max(SAFE_Y_MIN + t["pad_t"], min(SAFE_Y_MAX - t["h"] - t["pad_b"], t["cy"] - t["h"] / 2.0))
 
-    # 3. 確定性桌群防碰撞分離：把每桌含椅子的完整外框推開至少 20 px 走道，保證 0 重疊
-    aisle_gap = 20
-    for _ in range(40):
+    # 3. 確定性桌群防碰撞分離：把每桌含椅子的完整外框推開至少 14 px 走道，保證 0 重疊
+    aisle_gap = 14
+    for _ in range(60):
         moved = False
         for i in range(len(tbl_nodes)):
             for j in range(i + 1, len(tbl_nodes)):
