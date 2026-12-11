@@ -107,12 +107,11 @@ def _is_valid_chair_box(b: list[float], img_w: int, img_h: int) -> bool:
 
 
 def _merge_fragmented_tables(tables: list[dict], img_w: int, img_h: int) -> list[dict]:
-    """將斜拍下被切碎的共線或重疊桌框自動合併為完整長桌，避免同一張桌被拆成多個殘桌。"""
+    """僅合併確實重疊（IoU >= 0.25）的同桌碎片框，絕不跨越走道縫隙把兩張獨立桌子黏在一起。"""
     if len(tables) <= 1:
         return tables
 
     boxes = [{"box": list(t["box"]), "conf": t["conf"]} for t in tables]
-    gap_x = max(24.0, img_w * 0.025)
     merged = True
     while merged:
         merged = False
@@ -128,14 +127,7 @@ def _merge_fragmented_tables(tables: list[dict], img_w: int, img_h: int) -> list
                     continue
                 bx1, by1, bx2, by2 = boxes[j]["box"]
                 iou = compute_iou([ax1, ay1, ax2, ay2], [bx1, by1, bx2, by2])
-                # 檢查是否交疊或屬於同一橫向延伸帶的緊鄰碎片
-                acy = (ay1 + ay2) / 2.0
-                bcy = (by1 + by2) / 2.0
-                min_h = min(ay2 - ay1, by2 - by1)
-                horiz_dist = max(0.0, max(ax1, bx1) - min(ax2, bx2))
-                same_band = abs(acy - bcy) <= max(36.0, min_h * 0.65)
-                should_merge = (iou >= 0.12) or (same_band and horiz_dist <= gap_x)
-                if should_merge:
+                if iou >= 0.25:
                     ax1 = min(ax1, bx1)
                     ay1 = min(ay1, by1)
                     ax2 = max(ax2, bx2)
