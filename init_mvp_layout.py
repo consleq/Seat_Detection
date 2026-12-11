@@ -183,19 +183,36 @@ def detect_empty_scene(frame, model_path: str, chair_conf: float, table_conf: fl
                     if _is_valid_chair_box(gb, img_w, img_h):
                         raw_chairs.append({"box": gb, "conf": float(cf)})
 
-    # 強化 2：YOLO-World 零樣本開放詞彙補漏（專門救回透明壓克力椅與高腳吧台椅）
+    # 強化 2：YOLO-World 零樣本開放詞彙補漏（同步強化白色長桌主體與透明壓克力椅 / 吧台椅）
     world_weights = Path(__file__).resolve().with_name("yolov8s-worldv2.pt")
     if use_enhanced and world_weights.is_file():
         try:
             from ultralytics import YOLOWorld
 
+            chair_prompts = ["chair", "transparent chair", "plastic chair", "dining chair", "bar stool"]
+            table_prompts = ["dining table", "long white table", "cafeteria table", "round table"]
             wmodel = YOLOWorld(str(world_weights))
-            wmodel.set_classes(["chair", "transparent chair", "plastic chair", "dining chair", "bar stool"])
-            wres = wmodel.predict(frame, conf=max(0.25, chair_conf), imgsz=imgsz, verbose=False)[0]
+            wmodel.set_classes(chair_prompts + table_prompts)
+            wres = wmodel.predict(frame, conf=max(0.22, min(chair_conf, table_conf)), imgsz=imgsz, verbose=False)[0]
+            chair_prompt_count = len(chair_prompts)
             if wres.boxes is not None:
-                for b, cf in zip(wres.boxes.xyxy.cpu().tolist(), wres.boxes.conf.cpu().tolist()):
-                    if _is_valid_chair_box(b, img_w, img_h):
-                        raw_chairs.append({"box": b, "conf": float(cf)})
+                for b, cid, cf in zip(
+                    wres.boxes.xyxy.cpu().tolist(),
+                    wres.boxes.cls.int().cpu().tolist(),
+                    wres.boxes.conf.cpu().tolist(),
+                ):
+                    if cid < chair_prompt_count:
+                        if cf >= max(0.25, chair_conf) and _is_valid_chair_box(b, img_w, img_h):
+                            raw_chairs.append({"box": b, "conf": float(cf)})
+                    else:
+                        tbw, tbh = b[2] - b[0], b[3] - b[1]
+                        if (
+                            cf >= max(0.22, table_conf)
+                            and tbw >= 80
+                            and tbh >= 24
+                            and not (tbw > img_w * 0.85 and tbh > img_h * 0.70)
+                        ):
+                            raw_tables.append({"box": b, "conf": float(cf)})
         except Exception as exc:
             print(f"[init_mvp_layout] 略過 YOLO-World 補漏：{exc}")
 
@@ -240,16 +257,23 @@ def _split_and_sort_by_axis(seats: list[dict], ref_cx: float, ref_cy: float, ver
     return top, bot
 
 
+def _point_to_box_distance(px: float, py: float, box: list[float]) -> float:
+    """計算地板點 (px, py) 到桌子外框的最短歐氏距離（點在框內則為 0），避免長桌端點椅子被誤歸給隔壁桌。"""
+    x1, y1, x2, y2 = box
+    dx = max(x1 - px, 0.0, px - x2)
+    dy = max(y1 - py, 0.0, py - y2)
+    return math.hypot(dx, dy)
+
+
 def build_2d_floorplan(tables: list[dict], chairs: list[dict], img_w: int, img_h: int):
     """將空場照片中的桌椅轉譯為零重疊、具透視景深補償的 2D 平面圖資料。"""
     chair_w, chair_h = _chair_dims_for_count(len(chairs))
 
-    # 1. 建立桌子物件，改以地板接地點（底部偏中心）歸屬椅子，降低立體高度造成的偏移
+    # 1. 以桌子為主體建立節點，再以「桌緣最短距離 + 環繞半徑」收編周圍椅子
     tbl_nodes = []
     for t in tables:
         x1, y1, x2, y2 = t["box"]
         cx = (x1 + x2) / 2.0
-        # 桌子接地點偏向底緣（65% 高度）
         gy = y1 + (y2 - y1) * 0.65
         bw = x2 - x1
         bh = y2 - y1
@@ -266,14 +290,67 @@ def build_2d_floorplan(tables: list[dict], chairs: list[dict], img_w: int, img_h
             "seats": [],
         })
 
+    orphans = []
     for ch in chairs:
         bx1, by1, bx2, by2 = ch["box"]
-        # 幾何升級 1：取椅腳地板接地點 (cx, y2) 而非框中心，並記錄椅框高度供景深反推
         scx = (bx1 + bx2) / 2.0
         scy = float(by2)
+        sbw = max(24.0, float(bx2 - bx1))
         sbh = max(24.0, float(by2 - by1))
-        best_tbl = min(tbl_nodes, key=lambda t: math.hypot(scx - t["cam_cx"], scy - t["cam_cy"]))
-        best_tbl["seats"].append({"box": ch["box"], "scx": scx, "scy": scy, "bh": sbh})
+        seat_item = {"box": ch["box"], "scx": scx, "scy": scy, "bh": sbh}
+
+        if tbl_nodes:
+            # 依桌緣最短距離找歸屬桌子，並限制在 1.4 倍椅寬的合理環繞半徑內，避免跨走道硬拉
+            best_tbl = min(
+                tbl_nodes,
+                key=lambda t: (
+                    _point_to_box_distance(scx, scy, t["cam_box"]),
+                    math.hypot(scx - t["cam_cx"], scy - t["cam_cy"]),
+                ),
+            )
+            edge_dist = _point_to_box_distance(scx, scy, best_tbl["cam_box"])
+            max_reach = max(85.0, sbw * 1.4)
+            if edge_dist <= max_reach:
+                best_tbl["seats"].append(seat_item)
+            else:
+                orphans.append(seat_item)
+        else:
+            orphans.append(seat_item)
+
+    # 步驟 3：若存在落在所有桌緣外的孤立椅群（白桌漏抓），依相鄰距離聚類自動補建桌子
+    if orphans:
+        visited = [False] * len(orphans)
+        cluster_radius = max(140.0, img_w * 0.14)
+        for i in range(len(orphans)):
+            if visited[i]:
+                continue
+            queue = [i]
+            visited[i] = True
+            group = []
+            while queue:
+                cur = queue.pop(0)
+                group.append(orphans[cur])
+                for j in range(len(orphans)):
+                    if visited[j]:
+                        continue
+                    if math.hypot(orphans[cur]["scx"] - orphans[j]["scx"], orphans[cur]["scy"] - orphans[j]["scy"]) <= cluster_radius:
+                        visited[j] = True
+                        queue.append(j)
+            gx1 = min(s["box"][0] for s in group)
+            gy1 = min(s["box"][1] for s in group)
+            gx2 = max(s["box"][2] for s in group)
+            gy2 = max(s["box"][3] for s in group)
+            tbl_nodes.append({
+                "id": f"T_auto_{len(tbl_nodes) + 1}",
+                "label": f"T{len(tbl_nodes) + 1}",
+                "cam_box": [gx1, gy1, gx2, gy2],
+                "cam_cx": (gx1 + gx2) / 2.0,
+                "cam_cy": (gy1 + gy2) / 2.0,
+                "vertical": False,
+                "cx": 0.0,
+                "cy": 0.0,
+                "seats": group,
+            })
 
     # 移除沒有任何椅子歸屬的零散遠景桌框
     tbl_nodes = [t for t in tbl_nodes if t["seats"]]
