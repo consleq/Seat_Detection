@@ -66,12 +66,30 @@ def _load_reference_frame(source: Path, frame_index: int = 0):
         cap.release()
 
 
-def _dedup_boxes(items: list[dict], iou_th: float) -> list[dict]:
-    """依信心值由高到低去除高度重疊的重複偵測框。"""
+def _box_containment(box_a: list[float], box_b: list[float]) -> float:
+    """回傳交集面積佔較小框面積的比例（用於剔除切片產生的純椅腳碎片重複框）。"""
+    ix1 = max(box_a[0], box_b[0])
+    iy1 = max(box_a[1], box_b[1])
+    ix2 = min(box_a[2], box_b[2])
+    iy2 = min(box_a[3], box_b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(1.0, (box_a[2] - box_a[0]) * (box_a[3] - box_a[1]))
+    area_b = max(1.0, (box_b[2] - box_b[0]) * (box_b[3] - box_b[1]))
+    return inter / min(area_a, area_b)
+
+
+def _dedup_boxes(items: list[dict], iou_th: float, containment_th: float = 0.65) -> list[dict]:
+    """依信心值由高到低去除高度重疊或被大框包住的碎片偵測框。"""
     ordered = sorted(items, key=lambda x: x["conf"], reverse=True)
     kept: list[dict] = []
     for item in ordered:
-        if any(compute_iou(item["box"], k["box"]) >= iou_th for k in kept):
+        if any(
+            compute_iou(item["box"], k["box"]) >= iou_th
+            or _box_containment(item["box"], k["box"]) >= containment_th
+            for k in kept
+        ):
             continue
         kept.append(item)
     return kept
@@ -257,12 +275,62 @@ def _split_and_sort_by_axis(seats: list[dict], ref_cx: float, ref_cy: float, ver
     return top, bot
 
 
-def _point_to_box_distance(px: float, py: float, box: list[float]) -> float:
-    """計算地板點 (px, py) 到桌子外框的最短歐氏距離（點在框內則為 0），避免長桌端點椅子被誤歸給隔壁桌。"""
+def _point_to_box_distance(px: float, py: float, box: list[float], y_weight: float = 1.0) -> float:
+    """計算地板點 (px, py) 到桌子外框的加權最短距離，垂直權重較高可避免平行前後桌互相搶椅。"""
     x1, y1, x2, y2 = box
     dx = max(x1 - px, 0.0, px - x2)
     dy = max(y1 - py, 0.0, py - y2)
-    return math.hypot(dx, dy)
+    return math.hypot(dx, dy * y_weight)
+
+
+def _unify_contiguous_row_tables(tbl_nodes: list[dict]) -> None:
+    """同排一致性校正：緊鄰且地板 Y 座標一致的連續椅子列，強制統一歸屬該排多數決主桌，避免中段混入鄰桌編號。"""
+    flat = []
+    for t_idx, t in enumerate(tbl_nodes):
+        for s in t["seats"]:
+            flat.append({"seat": s, "t_idx": t_idx})
+    if len(flat) < 3:
+        return
+
+    visited = [False] * len(flat)
+    for i in range(len(flat)):
+        if visited[i]:
+            continue
+        queue = [i]
+        visited[i] = True
+        comp = []
+        while queue:
+            cur = queue.pop(0)
+            comp.append(cur)
+            sa = flat[cur]["seat"]
+            aw = sa["box"][2] - sa["box"][0]
+            ah = sa["box"][3] - sa["box"][1]
+            for j in range(len(flat)):
+                if visited[j]:
+                    continue
+                sb = flat[j]["seat"]
+                bw = sb["box"][2] - sb["box"][0]
+                bh = sb["box"][3] - sb["box"][1]
+                same_floor_line = abs(sa["scy"] - sb["scy"]) <= max(24.0, 0.35 * min(ah, bh))
+                horiz_gap = max(0.0, max(sa["box"][0], sb["box"][0]) - min(sa["box"][2], sb["box"][2]))
+                near_x = horiz_gap <= max(36.0, 0.75 * max(aw, bw))
+                if same_floor_line and near_x:
+                    visited[j] = True
+                    queue.append(j)
+        if len(comp) >= 3:
+            counts: dict[int, int] = {}
+            for idx in comp:
+                tid = flat[idx]["t_idx"]
+                counts[tid] = counts.get(tid, 0) + 1
+            majority_t = max(counts.items(), key=lambda kv: kv[1])[0]
+            if len(counts) > 1:
+                for idx in comp:
+                    flat[idx]["t_idx"] = majority_t
+
+    for t in tbl_nodes:
+        t["seats"] = []
+    for item in flat:
+        tbl_nodes[item["t_idx"]]["seats"].append(item["seat"])
 
 
 def build_2d_floorplan(tables: list[dict], chairs: list[dict], img_w: int, img_h: int):
@@ -300,12 +368,12 @@ def build_2d_floorplan(tables: list[dict], chairs: list[dict], img_w: int, img_h
         seat_item = {"box": ch["box"], "scx": scx, "scy": scy, "bh": sbh}
 
         if tbl_nodes:
-            # 依桌緣最短距離找歸屬桌子，並限制在 1.4 倍椅寬的合理環繞半徑內，避免跨走道硬拉
+            # 依加權桌緣最短距離找歸屬桌子，垂直距離加權 2.2 倍避免前後平行桌互搶椅子
             best_tbl = min(
                 tbl_nodes,
                 key=lambda t: (
-                    _point_to_box_distance(scx, scy, t["cam_box"]),
-                    math.hypot(scx - t["cam_cx"], scy - t["cam_cy"]),
+                    _point_to_box_distance(scx, scy, t["cam_box"], y_weight=2.2),
+                    abs(scy - t["cam_box"][3]) * 1.8 + abs(scx - t["cam_cx"]) * 0.5,
                 ),
             )
             edge_dist = _point_to_box_distance(scx, scy, best_tbl["cam_box"])
@@ -351,6 +419,9 @@ def build_2d_floorplan(tables: list[dict], chairs: list[dict], img_w: int, img_h
                 "cy": 0.0,
                 "seats": group,
             })
+
+    # 同排一致性校正：消除同一排連續椅子中段混入鄰桌編號的問題
+    _unify_contiguous_row_tables(tbl_nodes)
 
     # 移除沒有任何椅子歸屬的零散遠景桌框
     tbl_nodes = [t for t in tbl_nodes if t["seats"]]
