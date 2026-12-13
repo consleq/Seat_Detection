@@ -15,9 +15,14 @@ from live_tracking import LiveSeats, PersonMotion
 from stable_seats import StableSeats
 from seat_selector import CAMERA_ID, load_seats
 from pose_seat_detection import KPT_CONF_TH, SeatState, evaluate_seat_occupancy
+from model_seat_detection import (
+    PostureSmoother, assign_postures, dedupe_boxes, drop_small_boxes,
+    evaluate_seat_occupancy_by_class, model_imgsz, posture_classes,
+)
 
 
 WINDOW = "Restaurant Seat Detection"
+DEFAULT_MODEL = "models/seat.pt"
 TEMP_SEATS_PATH = Path(__file__).resolve().with_name("temp_seats.json")
 SNAPSHOT_INTERVAL = 0.5
 FIREBASE_INTERVAL = 1.0
@@ -36,9 +41,16 @@ def parse_args():
     # 例如: python main.py --no-firebase
     parser = argparse.ArgumentParser(description="即時偵測椅子並判斷占用狀態。")
     parser.add_argument("--seats", type=Path, help="使用固定座位設定檔並關閉即時椅子偵測")
-    parser.add_argument("--model", default="yolov8n-pose.pt", help="YOLO 姿勢模型檔案")
+    parser.add_argument("--model", default=DEFAULT_MODEL,
+                        help="坐姿/站姿偵測模型（預設 models/seat.pt）；"
+                             "給 yolov8n-pose.pt 則改用舊的關節點判斷")
+    parser.add_argument("--imgsz", type=int,
+                        help="推論輸入尺寸，預設沿用模型訓練時的 imgsz；CPU 太慢可改小，例如 640")
     parser.add_argument("--conf", type=float, default=0.4, help="人體偵測信心門檻")
-    parser.add_argument("--chair-model", default="yolov8n.pt", help="YOLO 椅子物件偵測模型檔案")
+    parser.add_argument("--posture-conf", type=float, default=0.15,
+                        help="坐姿模型判斷坐 / 站的信心門檻（預設 0.15）")
+    parser.add_argument("--chair-model", default="yolov8n.pt",
+                        help="COCO 物件偵測模型，負責找人與椅子")
     parser.add_argument("--chair-conf", type=float, default=0.35, help="椅子偵測信心門檻")
     parser.add_argument("--occupy-seconds", type=float, default=5.0,
                         help="確認坐姿占用所需秒數")
@@ -52,8 +64,12 @@ def parse_args():
     # 拒絕超出範圍的數值, 以及 NaN 或無限大
     if not math.isfinite(args.conf) or not 0 < args.conf <= 1:
         parser.error("--conf 必須大於 0 且不超過 1。")
+    if not math.isfinite(args.posture_conf) or not 0 < args.posture_conf <= 1:
+        parser.error("--posture-conf 必須大於 0 且不超過 1。")
     if not math.isfinite(args.chair_conf) or not 0 < args.chair_conf <= 1:
         parser.error("--chair-conf 必須大於 0 且不超過 1。")
+    if args.imgsz is not None and (args.imgsz < 32 or args.imgsz % 32):
+        parser.error("--imgsz 必須是 32 的倍數，例如 640、960、1280。")
     if not math.isfinite(args.movement_threshold) or args.movement_threshold <= 0:
         parser.error("--movement-threshold 必須是正數。")
     for name in ("occupy_seconds", "empty_seconds"):
@@ -108,20 +124,42 @@ def main():
 
     from ultralytics import YOLO
 
-    print(f"載入模型 {args.model}（首次使用且本機沒有檔案時，可能需要下載）。")
+    model_path = Path(args.model)
+    if model_path.parent != Path(".") and not model_path.exists():
+        raise FileNotFoundError(
+            f"找不到模型 {model_path}。請把訓練好的 best.pt 放到 models/ 並改名為 seat.pt，"
+            "或用 --model 指定路徑。"
+        )
+    print(f"載入模型 {args.model}。")
     model = YOLO(args.model)
-    if model.task != "pose" or model.names.get(0) != "person":
-        raise ValueError("請使用 class 0 為 person 的 YOLO 姿勢模型，例如 yolov8n-pose.pt。")
-    if live:
-        print(f"載入椅子偵測模型 {args.chair_model}（首次使用且本機沒有檔案時，可能需要下載）。")
+    # 坐姿模型（detect）直接分出 seated / standing；姿勢模型（pose）沿用關節點規則。
+    use_pose = model.task == "pose"
+    if use_pose:
+        if model.names.get(0) != "person":
+            raise ValueError("請使用 class 0 為 person 的 YOLO 姿勢模型，例如 yolov8n-pose.pt。")
+        person_classes, seated_classes = [0], set()
+        imgsz = args.imgsz or 640
+    elif model.task == "detect":
+        seated_list, standing_list = posture_classes(model.names)
+        person_classes, seated_classes = seated_list + standing_list, set(seated_list)
+        imgsz = args.imgsz or model_imgsz(model)
+    else:
+        raise ValueError("不支援的模型類型，請使用坐姿/站姿偵測模型或 YOLO 姿勢模型。")
+    print(f"判斷方式：{'關節點規則' if use_pose else '坐姿模型'}，類別 {dict(model.names)}，輸入尺寸 {imgsz}。")
+    # 坐姿模型模式下，COCO 模型負責找人（即時模式也同時找椅子）。
+    if live or not use_pose:
+        print(f"載入 COCO 偵測模型 {args.chair_model}（首次使用且本機沒有檔案時，可能需要下載）。")
         chair_model = YOLO(args.chair_model)
         if chair_model.task != "detect":
-            raise ValueError("請使用支援 chair 類別的 YOLO 物件偵測模型，例如 yolov8n.pt。")
-        chair_class = next(
-            (class_id for class_id, name in chair_model.names.items() if name == "chair"), None
-        )
-        if chair_class is None:
-            raise ValueError("椅子偵測模型缺少 chair 類別。")
+            raise ValueError("請使用 COCO 物件偵測模型，例如 yolov8n.pt。")
+        coco_ids = {name: class_id for class_id, name in chair_model.names.items()}
+        chair_class = coco_ids.get("chair")
+        coco_person = coco_ids.get("person")
+        if live and chair_class is None:
+            raise ValueError("COCO 偵測模型缺少 chair 類別。")
+        if not use_pose and coco_person is None:
+            raise ValueError("COCO 偵測模型缺少 person 類別。")
+    smoother = PostureSmoother()
     firebase, rest = (None, None) if args.no_firebase else connect_firebase()
     stable_seats = StableSeats() if live and firebase else None
     session_id = uuid4().hex
@@ -155,35 +193,65 @@ def main():
                 height, width = frame.shape[:2]
             elif frame.shape[:2] != (height, width):
                 raise ValueError("實際相機解析度與座位設定不符，請以相同解析度重新框選。")
-            # 5. 在完整畫面偵測人體與姿勢, classes=[0] 限定 person 類別
-            # 回傳結果是清單, 單張畫面取第 0 筆
-            result = model(frame, classes=[0], conf=args.conf, verbose=False)[0]
+            # 5. 偵測人體與椅子, 回傳結果是清單, 單張畫面取第 0 筆
             # xyxy 為 [左, 上, 右, 下], 轉到 CPU 後再轉成 Python 清單
-            boxes = [] if result.boxes is None else result.boxes.xyxy.cpu().tolist()
-            keypoints = ( # 關節點座標, 轉到 CPU 後再轉成 Python 清單
-                []
-                if result.keypoints is None or result.keypoints.xy is None
-                else result.keypoints.xy.cpu().tolist()
-            )
-            confidences = (
-                None
-                if result.keypoints is None or result.keypoints.conf is None
-                else result.keypoints.conf.cpu().tolist()
-            )
-            now = time.monotonic()
-            if live:
-                chair_result = chair_model(
-                    frame, classes=[chair_class], conf=args.chair_conf, verbose=False
+            keypoints, confidences = [], None
+            chair_boxes, chair_scores = [], []
+            if use_pose:
+                result = model(frame, classes=[0], conf=args.conf, verbose=False)[0]
+                boxes = [] if result.boxes is None else result.boxes.xyxy.cpu().tolist()
+                if result.keypoints is not None and result.keypoints.xy is not None:
+                    keypoints = result.keypoints.xy.cpu().tolist()
+                if result.keypoints is not None and result.keypoints.conf is not None:
+                    confidences = result.keypoints.conf.cpu().tolist()
+            if live or not use_pose:
+                # COCO 模型一次找人與椅子, 各自套用自己的信心門檻
+                wanted = ([chair_class] if live else []) + ([] if use_pose else [coco_person])
+                det = chair_model(
+                    frame, classes=wanted, conf=min(args.conf, args.chair_conf), verbose=False,
                 )[0]
-                chair_boxes = [] if chair_result.boxes is None else chair_result.boxes.xyxy.cpu().tolist()
+                boxes_all = [] if det.boxes is None else det.boxes.xyxy.cpu().tolist()
+                cls_all = [] if det.boxes is None else det.boxes.cls.int().cpu().tolist()
+                conf_all = [] if det.boxes is None else det.boxes.conf.cpu().tolist()
+                if not use_pose:
+                    boxes = [
+                        b for b, c, s in zip(boxes_all, cls_all, conf_all)
+                        if c == coco_person and s >= args.conf
+                    ]
+                for b, c, s in zip(boxes_all, cls_all, conf_all):
+                    if live and c == chair_class and s >= args.chair_conf:
+                        chair_boxes.append(b)
+                        chair_scores.append(s)
+            if not use_pose:
+                # 坐姿模型只負責判斷每個人坐或站
+                posture = model(
+                    frame, classes=person_classes, conf=args.posture_conf,
+                    imgsz=imgsz, verbose=False,
+                )[0]
+                p_boxes = [] if posture.boxes is None else posture.boxes.xyxy.cpu().tolist()
+                p_cls = [] if posture.boxes is None else posture.boxes.cls.int().cpu().tolist()
+                p_conf = [] if posture.boxes is None else posture.boxes.conf.cpu().tolist()
+                labels = assign_postures(boxes, p_boxes, p_cls, p_conf, seated_classes)
+            now = time.monotonic()
+            if not use_pose:
+                labels = smoother.update(boxes, labels, now)
+            if live:
+                # 同一張椅子被框兩次時只留一個, 避免重複座位
+                chair_boxes, chair_scores = drop_small_boxes(chair_boxes, chair_scores, height)
+                chair_boxes = dedupe_boxes(chair_boxes, chair_scores)
                 live_seats.update_boxes(chair_boxes, now, width, height)
                 seats = [seat.as_seat() for seat in live_seats.seats]
             else:
                 seats = fixed_seats
             moving = motion.update(boxes, now)
-            seat_observations, seated = evaluate_seat_occupancy(
-                seats, boxes, keypoints, confidences,
-            )
+            if use_pose:
+                seat_observations, seated = evaluate_seat_occupancy(
+                    seats, boxes, keypoints, confidences,
+                )
+            else:
+                seat_observations, seated = evaluate_seat_occupancy_by_class(
+                    seats, boxes, labels, height,
+                )
             if live:
                 active = live_seats.update_occupancy(
                     seat_observations, now, args.occupy_seconds, args.empty_seconds,
@@ -216,12 +284,19 @@ def main():
                         status = "checking" if state.occupied is None else state.occupied
                         firebase.update_status(seat["id"], status)
 
-            # 藍框為偵測到坐姿的人，灰框為其餘人。
+            # 藍框為偵測到坐姿的人，灰框為其餘人（Stand 站姿、? 坐姿模型沒判斷到）。
             for box, is_seated, is_moving in zip(boxes, seated, moving):
                 x1, y1, x2, y2 = map(int, box)
                 color = (255, 160, 0) if is_seated else (160, 160, 160)
                 cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2 if is_seated else 1)
-                label = "Sit" if is_seated else ("Moving" if is_moving else "Person")
+                if is_seated:
+                    label = "Sit"
+                elif is_moving:
+                    label = "Moving"
+                elif use_pose:
+                    label = "Person"
+                else:
+                    label = "Stand" if is_seated is False else "?"
                 cv2.putText(frame, label, (x1, max(12, y1 - 4)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1)
 
