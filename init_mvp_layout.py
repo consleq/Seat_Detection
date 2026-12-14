@@ -227,31 +227,55 @@ def detect_empty_scene_with_gemini(frame, gemini_model: str = "gemini-3.5-flash-
         },
     }
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{gemini_model}:generateContent"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "x-goog-api-key": api_key,
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            raw_body = resp.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        detail = ""
-        try:
-            err_json = json.loads(exc.read().decode("utf-8", errors="ignore"))
-            detail = err_json.get("error", {}).get("message", "")
-        except Exception:
-            pass
-        raise RuntimeError(f"Gemini API 錯誤（HTTP {exc.code}）：{detail or exc.reason}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"無法連線 Gemini API：{exc.reason}") from exc
-    except TimeoutError as exc:
-        raise RuntimeError("Gemini API 回應逾時（超過 60 秒），請稍後重試。") from exc
+    import time
+
+    candidate_models = [gemini_model]
+    for fb in ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash-lite"):
+        if fb not in candidate_models:
+            candidate_models.append(fb)
+
+    raw_body = None
+    last_err = "未知錯誤"
+    for model_name in candidate_models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        for attempt in range(2):
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": api_key,
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    raw_body = resp.read().decode("utf-8")
+                break
+            except urllib.error.HTTPError as exc:
+                detail = ""
+                try:
+                    err_json = json.loads(exc.read().decode("utf-8", errors="ignore"))
+                    detail = err_json.get("error", {}).get("message", "")
+                except Exception:
+                    pass
+                last_err = f"Gemini API 錯誤（{model_name}, HTTP {exc.code}）：{detail or exc.reason}"
+                if exc.code in (503, 429) and attempt == 0:
+                    time.sleep(2.0)
+                    continue
+                if exc.code in (404, 503, 429):
+                    break  # 嘗試下一個備援模型
+                raise RuntimeError(last_err) from exc
+            except urllib.error.URLError as exc:
+                raise RuntimeError(f"無法連線 Gemini API：{exc.reason}") from exc
+            except TimeoutError as exc:
+                last_err = f"Gemini API 回應逾時（{model_name}）"
+                break
+        if raw_body is not None:
+            break
+
+    if raw_body is None:
+        raise RuntimeError(last_err)
 
     data = json.loads(raw_body)
     candidates = data.get("candidates") or []
