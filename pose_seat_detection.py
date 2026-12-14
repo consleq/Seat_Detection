@@ -155,8 +155,8 @@ def seated_hip(kpts, conf):
     return None
 
 
-def evaluate_seat_occupancy(seats, boxes, keypoints, confidences):
-    """回傳逐席觀察（坐著 True、持續確認 None、無人 False）和逐人坐姿。"""
+def evaluate_seat_occupancy(seats, boxes, keypoints, confidences, *, moving=None):
+    """先排除移動與站姿，再以坐姿髖部中心判斷逐席占用（True 坐著、None 確認中、False 無人）。"""
     seat_boxes = [seat_box(seat["points"]) for seat in seats]
     observations = [False] * len(seats)
     seated = []
@@ -166,7 +166,11 @@ def evaluate_seat_occupancy(seats, boxes, keypoints, confidences):
             confidences[index]
             if confidences is not None and index < len(confidences) else None
         )
-        hip = seated_hip(kpts, conf)
+        is_moving = bool(moving[index]) if moving is not None and index < len(moving) else False
+        # 1. 先判斷移動與站姿（is_standing），判為站姿則不進入坐姿占用判定
+        standing = is_standing(kpts, conf, person_box=person_box, moving=is_moving)
+        # 2. 非站姿才以肩、髖、膝幾何檢查坐姿並取得髖部中心
+        hip = None if standing else seated_hip(kpts, conf)
         seated.append(hip is not None)
         overlaps = [seat_overlap_ratio(person_box, box) for box in seat_boxes]
         candidates = [
