@@ -181,7 +181,7 @@ def _load_gemini_api_key() -> str:
     return ""
 
 
-def detect_empty_scene_with_gemini(frame, gemini_model: str = "gemini-2.5-flash"):
+def detect_empty_scene_with_gemini(frame, gemini_model: str = "gemini-3.5-flash-lite"):
     """呼叫 Gemini Vision REST API 進行單張空場語意建圖，回傳桌椅外框與語意歸屬桌號。"""
     api_key = _load_gemini_api_key()
     if not api_key:
@@ -224,7 +224,6 @@ def detect_empty_scene_with_gemini(frame, gemini_model: str = "gemini-2.5-flash"
         "generationConfig": {
             "responseMimeType": "application/json",
             "temperature": 0.1,
-            "thinkingConfig": {"thinkingBudget": 0},
         },
     }
 
@@ -833,7 +832,7 @@ def parse_args():
     parser.add_argument("--frame-index", type=int, default=0, help="若為影片，擷取第幾幀作為空場基準（預設 0）")
     parser.add_argument("--model", default="yolov8m.pt", help="YOLO 偵測模型（預設 yolov8m.pt）")
     parser.add_argument("--use-gemini", action="store_true", help="改用 Gemini Vision API 進行空場語意建圖（需設定 GEMINI_API_KEY）")
-    parser.add_argument("--gemini-model", default="gemini-2.5-flash", help="Gemini 視覺模型名稱（預設 gemini-2.5-flash）")
+    parser.add_argument("--gemini-model", default="gemini-3.5-flash-lite", help="Gemini 視覺模型名稱（預設 gemini-3.5-flash-lite）")
     parser.add_argument("--chair-conf", type=float, default=0.20, help="椅子偵測信心門檻")
     parser.add_argument("--table-conf", type=float, default=0.20, help="桌子偵測信心門檻")
     parser.add_argument("--output", type=Path, default=Path("mvp_seats.json"), help="輸出固定座位設定檔路徑")
