@@ -1,0 +1,1134 @@
+:root {
+  --bg-desk: #e5e2da;
+  --bg-panel: #ffffff;
+  --bg-subtle: #f5f3ee;
+  --line: #d4cfc4;
+  --line-dark: #2b2927;
+  --ink: #23211f;
+  --ink-muted: #6b665e;
+  --ink-faint: #9a9489;
+
+  /* 暖木色（桌子與櫃檯） */
+  --wood-fill: #8c4a1c;
+  --wood-fill-light: #a15a27;
+  --wood-border: #5a2e0e;
+
+  /* 座位狀態語意色（低疲勞度、高辨識） */
+  --avail-fill: #d7f0e0;
+  --avail-border: #2e7d52;
+  --avail-back: #2e7d52;
+  --avail-text: #184a2f;
+
+  --occ-fill: #cbc7bf;
+  --occ-border: #878279;
+  --occ-back: #68645c;
+  --occ-text: #4a4741;
+
+  --check-fill: #fdebc8;
+  --check-border: #c27b14;
+  --check-back: #c27b14;
+  --check-text: #7c4d08;
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg-desk);
+  color: var(--ink);
+  font-family: "Inter", "Noto Sans TC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 全螢幕固定 POS 分欄佈局 */
+.pos-shell {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 336px;
+  height: 100vh;
+  overflow: hidden;
+}
+
+/* ========== 左側平面圖主區 ========== */
+.plan-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  height: 100vh;
+  background: var(--bg-desk);
+  position: relative;
+}
+
+.plan-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 20px;
+  background: #efede8;
+  border-bottom: 1px solid var(--line);
+}
+
+.plan-legend {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.swatch {
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.swatch-avail {
+  background: var(--avail-fill);
+  border-color: var(--avail-border);
+}
+
+.swatch-occ {
+  background: var(--occ-fill);
+  border-color: var(--occ-border);
+}
+
+.swatch-check {
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--check-fill),
+    var(--check-fill) 3px,
+    #f6d99e 3px,
+    #f6d99e 6px
+  );
+  border-color: var(--check-border);
+}
+
+.swatch-manual {
+  background: var(--line-dark);
+  color: #ffffff;
+}
+
+/* 方正分段篩選列（POS 觸控風格） */
+.filter-bar {
+  display: inline-flex;
+  border: 1px solid #bfb9ad;
+  background: #ffffff;
+}
+
+.seg-btn {
+  border: none;
+  border-right: 1px solid #d4cfc4;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 6px 12px;
+  cursor: pointer;
+}
+
+.seg-btn:last-child {
+  border-right: none;
+}
+
+.seg-btn:hover {
+  background: var(--bg-subtle);
+  color: var(--ink);
+}
+
+.seg-btn.active {
+  background: var(--line-dark);
+  color: #ffffff;
+}
+
+/* 平面圖捲動視區 */
+.plan-viewport {
+  flex: 1;
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.floorplan-board {
+  position: relative;
+  width: 880px;
+  height: 560px;
+  flex-shrink: 0;
+  background: #ffffff;
+  border: 1px solid #c5bfb3;
+  box-shadow: 0 4px 16px rgba(35, 33, 31, 0.08);
+  user-select: none;
+}
+
+.floorplan-board.editing {
+  outline: 2px dashed var(--wood-fill);
+  outline-offset: 4px;
+}
+
+.arch-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.arch-label {
+  font-size: 13px;
+  font-weight: 700;
+  fill: #3d3935;
+}
+
+.arch-label-light {
+  font-size: 12px;
+  font-weight: 700;
+  fill: #fdfaf5;
+  letter-spacing: 0.1em;
+}
+
+.arch-sublabel {
+  font-size: 11px;
+  font-weight: 600;
+  fill: #7b756b;
+}
+
+.arch-aisle {
+  font-size: 12px;
+  font-weight: 700;
+  fill: #c0bab0;
+  letter-spacing: 0.4em;
+}
+
+.arch-door-label {
+  font-size: 11px;
+  font-weight: 700;
+  fill: #ffffff;
+  letter-spacing: 0.12em;
+}
+
+.tables-layer,
+.seats-layer {
+  position: absolute;
+  inset: 0;
+}
+
+/* ========== 暖原木實體桌子 ========== */
+.wood-table {
+  position: absolute;
+  background: linear-gradient(180deg, var(--wood-fill-light) 0%, var(--wood-fill) 100%);
+  border: 2px solid var(--wood-border);
+  border-radius: 3px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+/* [新增功能 #4A] 圓桌、吧台與編輯模式可拖曳桌子 */
+.wood-table.shape-round {
+  border-radius: 50%;
+}
+
+.wood-table.shape-bar {
+  border-radius: 2px;
+  background: linear-gradient(180deg, #74421f 0%, #5e3417 100%);
+}
+
+.wood-table.editable {
+  pointer-events: auto;
+  cursor: grab;
+}
+
+.wood-table.editable.selected {
+  outline: 2.5px solid var(--line-dark);
+  outline-offset: 2px;
+}
+
+.wood-table.dragging {
+  cursor: grabbing;
+  z-index: 20;
+}
+
+/* 學餐附電源插座標記 */
+.outlet-tag {
+  position: absolute;
+  right: 4px;
+  bottom: 3px;
+  padding: 1px 5px;
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #d97706;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.outlet-check-field {
+  grid-column: span 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.wood-table-num {
+  font-size: 15px;
+  font-weight: 700;
+  color: #ffffff;
+  letter-spacing: 0.06em;
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.25);
+}
+
+.table-del-btn {
+  position: absolute;
+  top: -8px;
+  right: -8px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1.5px solid #ffffff;
+  background: #dc2626;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+
+.table-del-btn:hover {
+  background: #b91c1c;
+}
+
+/* ========== 俯視方向椅子 ========== */
+.chair-node {
+  position: absolute;
+  width: 52px;
+  height: 46px;
+  border: 1.5px solid var(--avail-border);
+  border-radius: 4px;
+  background: var(--avail-fill);
+  color: var(--avail-text);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.22s ease, border-color 0.22s ease, opacity 0.2s ease;
+}
+
+.chair-node:hover {
+  outline: 2px solid rgba(43, 41, 39, 0.35);
+  z-index: 6;
+}
+
+.chair-node.selected {
+  outline: 2.5px solid var(--line-dark);
+  outline-offset: 1px;
+  z-index: 10;
+}
+
+/* 椅背條（預設固定於上方，搭配 chair-node 整體 360 度旋轉實現任意方向） */
+.chair-back {
+  position: absolute;
+  top: -1.5px;
+  left: 3px;
+  right: 3px;
+  height: 6px;
+  border-radius: 2px 2px 0 0;
+  background: var(--avail-back);
+  pointer-events: none;
+}
+
+.chair-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+
+.chair-label {
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+/* 高密度座位自動縮小模式（避免 25~45 張椅子在平面圖上互相蓋住） */
+.chair-node.compact {
+  width: 40px;
+  height: 36px;
+}
+
+.chair-node.compact .chair-label {
+  font-size: 10px;
+}
+
+.chair-node.compact .person-dot {
+  width: 8px;
+  height: 8px;
+  margin-top: 2px;
+}
+
+.chair-node.micro {
+  width: 32px;
+  height: 28px;
+}
+
+.chair-node.micro .chair-back {
+  height: 4px;
+}
+
+.chair-node.micro .chair-label {
+  font-size: 9px;
+}
+
+.chair-node.micro .person-dot {
+  width: 6px;
+  height: 6px;
+  margin-top: 1px;
+}
+
+/* 入座人形俯視小點（有人時顯示） */
+.person-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #57534e;
+  margin-top: 3px;
+}
+
+/* 狀態樣式 */
+.chair-node.status-available {
+  background: var(--avail-fill);
+  border-color: var(--avail-border);
+  color: var(--avail-text);
+}
+
+.chair-node.status-available .chair-back {
+  background: var(--avail-back);
+}
+
+.chair-node.status-occupied {
+  background: var(--occ-fill);
+  border-color: var(--occ-border);
+  color: var(--occ-text);
+}
+
+.chair-node.status-occupied .chair-back {
+  background: var(--occ-back);
+}
+
+.chair-node.status-checking {
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--check-fill),
+    var(--check-fill) 4px,
+    #f6d99e 4px,
+    #f6d99e 8px
+  );
+  border-color: var(--check-border);
+  border-style: dashed;
+  color: var(--check-text);
+}
+
+.chair-node.status-checking .chair-back {
+  background: var(--check-back);
+}
+
+.chair-node.dimmed {
+  opacity: 0.22;
+}
+
+.chair-node.dragging {
+  cursor: grabbing;
+  z-index: 25;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.2);
+}
+
+.manual-flag {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 15px;
+  height: 15px;
+  background: var(--line-dark);
+  color: #ffffff;
+  font-size: 9px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid #ffffff;
+}
+
+.edit-banner {
+  display: none;
+  padding: 8px 20px;
+  background: #3a2312;
+  color: #fdf6ec;
+  font-size: 12px;
+  font-weight: 600;
+  border-top: 1px solid #24150a;
+}
+
+.edit-banner.visible {
+  display: block;
+}
+
+/* ========== 右側固定 POS 控制欄 ========== */
+.pos-sidebar {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-panel);
+  border-left: 1px solid var(--line);
+  height: 100vh;
+  overflow-y: auto;
+}
+
+.side-section {
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--line);
+}
+
+.venue-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.venue-name {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.env-select {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 6px;
+  border: 1px solid #bfb9ad;
+  background: var(--bg-subtle);
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.conn-row {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.conn-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #9a9489;
+  flex-shrink: 0;
+}
+
+.conn-dot.online {
+  background: #2e7d52;
+}
+
+.conn-dot.demo {
+  background: #c27b14;
+}
+
+.conn-dot.offline {
+  background: #b91c1c;
+}
+
+/* 3 欄 POS 計數器 */
+.kpi-grid {
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+}
+
+.kpi-cell {
+  padding: 14px 10px;
+  text-align: center;
+  border-right: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.kpi-cell:last-child {
+  border-right: none;
+}
+
+.kpi-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.kpi-num {
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1.1;
+}
+
+.kpi-avail {
+  background: #eef8f1;
+}
+
+.kpi-avail .kpi-num {
+  color: #1f6b43;
+}
+
+.kpi-occ .kpi-num {
+  color: #57534e;
+}
+
+/* 座位詳情檢視器 */
+.inspector-section {
+  flex: 1;
+}
+
+.section-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-muted);
+  letter-spacing: 0.06em;
+  margin-bottom: 12px;
+}
+
+.inspector-empty {
+  padding: 16px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--line);
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--ink-muted);
+}
+
+.inspector-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.inspector-title {
+  font-size: 20px;
+  font-weight: 700;
+}
+
+.inspector-id {
+  font-size: 11px;
+  color: var(--ink-faint);
+  margin-top: 2px;
+}
+
+.status-tag {
+  font-size: 12px;
+  font-weight: 700;
+  padding: 4px 10px;
+  border: 1.5px solid transparent;
+}
+
+.status-tag.available {
+  background: var(--avail-fill);
+  border-color: var(--avail-border);
+  color: var(--avail-text);
+}
+
+.status-tag.occupied {
+  background: var(--occ-fill);
+  border-color: var(--occ-border);
+  color: var(--occ-text);
+}
+
+.status-tag.checking {
+  background: var(--check-fill);
+  border-color: var(--check-border);
+  color: var(--check-text);
+}
+
+.inspector-meta {
+  margin-top: 10px;
+  padding: 8px 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.admin-only-block {
+  display: none;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.admin-only-block.visible {
+  display: block;
+}
+
+.sub-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-muted);
+  margin: 12px 0 6px;
+}
+
+.sub-label:first-child {
+  margin-top: 0;
+}
+
+.pos-btn-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.pos-btn {
+  border: 1px solid #bfb9ad;
+  background: #ffffff;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 9px 6px;
+  cursor: pointer;
+}
+
+.pos-btn:hover {
+  background: var(--bg-subtle);
+}
+
+.pos-btn.active,
+.pos-btn.primary {
+  background: var(--line-dark);
+  border-color: var(--line-dark);
+  color: #ffffff;
+}
+
+.pos-btn.full {
+  width: 100%;
+  padding: 9px 12px;
+}
+
+.prop-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.prop-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.prop-field:last-child {
+  grid-column: span 2;
+}
+
+.prop-field input,
+.prop-field select {
+  padding: 6px 8px;
+  border: 1px solid #bfb9ad;
+  font-size: 13px;
+  color: var(--ink);
+  background: #ffffff;
+}
+
+/* 底部模式切換與管理動作 */
+.side-footer {
+  border-bottom: none;
+  background: #faf9f6;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mode-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border: 1px solid #bfb9ad;
+  background: #ffffff;
+}
+
+.mode-tab {
+  border: none;
+  background: transparent;
+  padding: 8px 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink-muted);
+  cursor: pointer;
+}
+
+.mode-tab.active {
+  background: var(--wood-fill);
+  color: #ffffff;
+}
+
+.admin-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* 本機 MP4 影片上傳辨識區塊 */
+.video-runner-box {
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.runner-status {
+  font-size: 11px;
+  padding: 5px 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--line);
+  color: var(--ink-muted);
+  word-break: break-all;
+}
+
+.runner-status.running {
+  background: var(--avail-fill);
+  border-color: var(--avail-border);
+  color: var(--avail-text);
+  font-weight: 600;
+}
+
+.runner-status.error {
+  background: #fef2f2;
+  border-color: #dc2626;
+  color: #991b1b;
+}
+
+.file-input {
+  font-size: 11px;
+  color: var(--ink);
+  width: 100%;
+}
+
+.runner-opts {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.runner-opts label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.runner-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.pos-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* 即時 AI 辨識子母監控窗（POS 風格實線外框） */
+.live-monitor {
+  position: absolute;
+  right: 18px;
+  bottom: 18px;
+  width: 340px;
+  background: #1c1a18;
+  border: 2px solid var(--line-dark);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+}
+
+.live-monitor.expanded {
+  width: min(600px, calc(100% - 36px));
+}
+
+.monitor-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: var(--line-dark);
+  color: #f5f3ee;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.monitor-btns {
+  display: flex;
+  gap: 4px;
+}
+
+.monitor-btn {
+  border: 1px solid #6b665e;
+  background: transparent;
+  color: #f5f3ee;
+  font-size: 11px;
+  padding: 2px 7px;
+  cursor: pointer;
+}
+
+.monitor-btn:hover {
+  background: #46423d;
+}
+
+.monitor-body {
+  background: #11100f;
+  min-height: 190px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.monitor-body img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+/* [新增功能 #5] 心跳逾時離線警示條與平面圖半透明 */
+.offline-banner {
+  padding: 7px 20px;
+  background: #7f1d1d;
+  color: #fef2f2;
+  font-size: 12px;
+  font-weight: 600;
+  border-top: 1px solid #450a0a;
+}
+
+.floorplan-board.offline-dim {
+  opacity: 0.72;
+}
+
+/* [新增功能 #4A] 角度快捷鍵、桌子工具列與編輯器 */
+.angle-presets {
+  grid-column: span 2;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+}
+
+.mini-btn {
+  border: 1px solid #bfb9ad;
+  background: var(--bg-subtle);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 2px;
+  cursor: pointer;
+}
+
+.mini-btn:hover {
+  background: #e5e2da;
+}
+
+.shape-tools {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.table-inspector {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+/* [新增功能 #4B] Homography 四點透視校正視窗 */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(20, 18, 16, 0.62);
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.modal-box {
+  width: min(688px, 100%);
+  background: #ffffff;
+  border: 2px solid var(--line-dark);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.32);
+  display: flex;
+  flex-direction: column;
+}
+
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  background: var(--line-dark);
+  color: #f5f3ee;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.modal-desc {
+  padding: 10px 14px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-muted);
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--line);
+}
+
+.calib-wrap {
+  position: relative;
+  width: 640px;
+  max-width: 100%;
+  aspect-ratio: 4 / 3;
+  margin: 12px auto;
+  background: #181715;
+  border: 1px solid var(--line-dark);
+}
+
+.calib-wrap img,
+.calib-wrap canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.calib-wrap img {
+  object-fit: fill;
+  pointer-events: none;
+}
+
+.calib-wrap canvas {
+  cursor: crosshair;
+}
+
+.modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-top: 1px solid var(--line);
+  background: #faf9f6;
+}
+
+.calib-status {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.modal-actions {
+  display: flex;
+  gap: 6px;
+}
+
+/* [符合 SPEC.md Section 3] 團隊登入狀態列與登入視窗 */
+.auth-signed-in {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.auth-email {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.login-modal-box {
+  width: min(380px, 100%);
+}
+
+.login-form {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.login-error {
+  font-size: 12px;
+  padding: 6px 8px;
+  background: #fef2f2;
+  border: 1px solid #dc2626;
+  color: #991b1b;
+}
+
+/* 手機與窄螢幕自適應 */
+@media (max-width: 960px) {
+  .pos-shell {
+    grid-template-columns: 1fr;
+    height: auto;
+    overflow: visible;
+  }
+
+  .plan-pane {
+    height: auto;
+  }
+
+  .plan-viewport {
+    justify-content: flex-start;
+    padding: 12px;
+  }
+
+  .pos-sidebar {
+    height: auto;
+    border-left: none;
+    border-top: 2px solid var(--line-dark);
+  }
+}

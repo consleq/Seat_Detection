@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>餐廳空位平面圖｜即時座位監控</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700&family=Noto+Sans+TC:wght@400;500;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="./styles.css?v=12" />
+</head>
+<body>
+  <div class="pos-shell">
+    <!-- 左側主區域：暖木質建築平面圖 -->
+    <main class="plan-pane" aria-label="2D 餐廳建築平面圖">
+      <div class="plan-topbar">
+        <div class="plan-legend">
+          <span class="legend-item"><span class="swatch swatch-avail"></span>空位</span>
+          <span class="legend-item"><span class="swatch swatch-occ"></span>有人</span>
+          <span class="legend-item"><span class="swatch swatch-check"></span>確認中</span>
+        </div>
+
+        <div class="filter-bar" role="group" aria-label="空位篩選">
+          <button class="seg-btn active" data-filter="all" type="button">全部</button>
+          <button class="seg-btn" data-filter="available" type="button">只看空位</button>
+          <button class="seg-btn" data-filter="pair" type="button">2 人以上相鄰</button>
+        </div>
+      </div>
+
+      <div class="plan-viewport" id="planViewport">
+        <div class="floorplan-board" id="floorplanStage">
+          <!-- 單鏡頭局部監控區通用底圖（Zone A：無寫死特定場地設施，保留真實相對方位） -->
+          <svg
+            class="arch-layer"
+            viewBox="0 0 880 560"
+            width="880"
+            height="560"
+            aria-hidden="true"
+          >
+            <defs>
+              <pattern id="zoneGrid" width="40" height="40" patternUnits="userSpaceOnUse">
+                <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#e7e3da" stroke-width="1" />
+              </pattern>
+            </defs>
+
+            <!-- 監控區地板與淡色建築格線 -->
+            <rect x="24" y="24" width="832" height="512" fill="#f6f4ef" />
+            <rect x="24" y="64" width="832" height="432" fill="url(#zoneGrid)" />
+
+            <!-- 頂部區域標示（鏡頭遠端） -->
+            <rect x="24" y="24" width="832" height="40" fill="#ebe7df" />
+            <line x1="24" y1="64" x2="856" y2="64" stroke="#d4cec2" stroke-width="1.5" stroke-dasharray="6 4" />
+            <text x="440" y="49" text-anchor="middle" class="arch-label">
+              局部監控區（Zone A）｜鏡頭遠端
+            </text>
+
+            <!-- 底部攝影機視角方向（鏡頭近端） -->
+            <rect x="24" y="496" width="832" height="40" fill="#ebe7df" />
+            <line x1="24" y1="496" x2="856" y2="496" stroke="#d4cec2" stroke-width="1.5" stroke-dasharray="6 4" />
+            <polygon points="440,504 432,516 448,516" fill="#5c574f" />
+            <text x="440" y="530" text-anchor="middle" class="arch-sublabel">
+              攝影機架設方向（畫面近端）
+            </text>
+
+            <!-- 外框實線 -->
+            <rect
+              x="24"
+              y="24"
+              width="832"
+              height="512"
+              fill="none"
+              stroke="#2b2927"
+              stroke-width="4"
+            />
+          </svg>
+
+          <!-- 動態桌子層（暖原木桌面 + 桌號） -->
+          <div class="tables-layer" id="tablesLayer"></div>
+          <!-- 動態椅子層（真實俯視方向椅子） -->
+          <div class="seats-layer" id="seatsLayer"></div>
+        </div>
+      </div>
+
+      <!-- [新增功能 #5] 心跳逾時 / 偵測離線提示條 -->
+      <div class="offline-banner" id="offlineBanner" style="display: none;">
+        偵測端目前離線或逾時未回報心跳，畫面僅顯示最後紀錄狀態。
+      </div>
+
+      <!-- 編輯排版時的頂部提示條 -->
+      <div class="edit-banner" id="editBanner">
+        <span>排版編輯模式：拖曳椅子或桌子微調位置，雙擊椅子直接改座號（同步連動實景照片），多餘空桌可按右上 × 刪除；完成後按「儲存排版至雲端」。</span>
+      </div>
+
+      <!-- 即時 AI 辨識預覽子母窗（辨識執行中自動浮現） -->
+      <div class="live-monitor" id="liveMonitor" style="display: none;">
+        <div class="monitor-bar">
+          <span class="monitor-title" id="monitorTitle">即時辨識畫面</span>
+          <div class="monitor-btns">
+            <button class="monitor-btn" id="btnToggleMonitorSize" type="button">放大</button>
+            <button class="monitor-btn" id="btnHideMonitor" type="button">隱藏</button>
+          </div>
+        </div>
+        <div class="monitor-body">
+          <img id="livePreviewImg" alt="即時 AI 辨識預覽" />
+        </div>
+      </div>
+    </main>
+
+    <!-- 右側固定 POS 控制與狀態欄 -->
+    <aside class="pos-sidebar" aria-label="座位統計與操作面板">
+      <!-- 1. 場地與連線狀態 -->
+      <section class="side-section side-header">
+        <div class="venue-row">
+          <h1 class="venue-name" id="venueName">社課實驗教室</h1>
+          <select class="env-select" id="envSelect" aria-label="選擇資料環境" style="display: none;">
+            <option value="ui_dev">ui_dev（隔離）</option>
+            <option value="test">test（實機）</option>
+          </select>
+        </div>
+        <div class="conn-row">
+          <span class="conn-dot" id="connectionDot"></span>
+          <span class="conn-text" id="connectionText">連線中</span>
+        </div>
+      </section>
+
+      <!-- 2. POS 大字體空位計數器 -->
+      <section class="side-section kpi-grid" aria-live="polite">
+        <div class="kpi-cell kpi-avail">
+          <span class="kpi-title">可用空位</span>
+          <span class="kpi-num tabular-nums" id="availableCount">0</span>
+        </div>
+        <div class="kpi-cell kpi-occ">
+          <span class="kpi-title">已占用</span>
+          <span class="kpi-num tabular-nums" id="occupiedCount">0</span>
+        </div>
+        <div class="kpi-cell">
+          <span class="kpi-title">總座位</span>
+          <span class="kpi-num tabular-nums" id="totalCount">0</span>
+        </div>
+      </section>
+
+      <!-- 3. 選中座位詳情與操作區（常駐顯示，不彈窗） -->
+      <section class="side-section inspector-section">
+        <div class="venue-row" style="margin-bottom: 8px;">
+          <div class="section-label" style="margin-bottom: 0;">座位資訊與操作</div>
+          <button class="mini-btn" id="btnOpenPhotoView" type="button">實景照片對照</button>
+        </div>
+
+        <div class="inspector-empty" id="inspectorEmpty">
+          點選左側平面圖上的任一張椅子，即可查看狀態持續時間，並同步於實景對照視窗定位。
+        </div>
+
+        <div class="inspector-body" id="inspectorBody" style="display: none;">
+          <div class="inspector-head">
+            <div>
+              <div class="inspector-title" id="dockSeatName">A1</div>
+              <div class="inspector-id" id="dockSeatId">ID: S01</div>
+            </div>
+            <span class="status-tag" id="dockStatusBadge">空位</span>
+          </div>
+
+          <div class="inspector-meta tabular-nums" id="dockMetaText">
+            AI 即時偵測｜已空出 0 分 00 秒
+          </div>
+
+          <!-- 管理員座位微調 -->
+          <div class="admin-only-block" id="dockAdminControls">
+            <div class="sub-label">座位屬性</div>
+            <div class="prop-grid">
+              <label class="prop-field">
+                <span>顯示座號</span>
+                <input id="inputSeatLabel" type="text" maxlength="10" />
+              </label>
+              <label class="prop-field">
+                <span>所屬桌號</span>
+                <input id="inputTableId" type="text" maxlength="8" />
+              </label>
+              <div class="prop-field">
+                <span>椅背方向</span>
+                <div class="angle-presets">
+                  <button class="mini-btn" data-angle="0" type="button">上 0°</button>
+                  <button class="mini-btn" data-angle="90" type="button">右 90°</button>
+                  <button class="mini-btn" data-angle="180" type="button">下 180°</button>
+                  <button class="mini-btn" data-angle="270" type="button">左 270°</button>
+                </div>
+              </div>
+            </div>
+            <button class="pos-btn full primary" id="btnApplySeatMeta" type="button">套用座位屬性</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. 底部團隊登入、模式切換與排版管理（依 SPEC.md Section 3 權限隔離） -->
+      <section class="side-section side-footer">
+        <div class="auth-bar" id="authBar">
+          <button class="pos-btn full" id="btnGoogleLogin" type="button">以 Google 帳號登入（團隊管理）</button>
+          <div class="auth-signed-in" id="authSignedIn" style="display: none;">
+            <span class="auth-email" id="authEmailText"></span>
+            <button class="mini-btn" id="btnLogout" type="button">登出</button>
+          </div>
+          <div class="login-error" id="authNoticeText" style="display: none; margin-top: 6px;"></div>
+        </div>
+
+        <div class="mode-tabs" id="modeTabs" role="tablist" aria-label="檢視模式" style="display: none;">
+          <button class="mode-tab active" id="btnUserMode" type="button" role="tab">使用者檢視</button>
+          <button class="mode-tab" id="btnAdminMode" type="button" role="tab">管理員模式</button>
+        </div>
+
+        <div class="admin-tools" id="adminTools" style="display: none;">
+          <button class="pos-btn full" id="btnToggleEdit" type="button">編輯平面圖排版</button>
+
+          <button class="pos-btn full primary" id="btnSaveLayout" type="button" style="display: none;">
+            儲存排版至雲端
+          </button>
+
+          <button class="pos-btn full" id="btnClearFirestore" type="button" style="display: none;">
+            清空所有座位（ui_dev）
+          </button>
+
+          <!-- 本機圖片建圖 / MP4 影片辨識面板 -->
+          <div class="video-runner-box" id="videoRunnerBox">
+            <div class="sub-label">素材測試（圖片建圖 / 影片辨識）</div>
+            <div class="runner-status" id="runnerStatusText">檢查本機辨識服務中</div>
+            <input class="file-input" id="inputVideoFile" type="file" accept="video/mp4,video/*,image/jpeg,image/png,image/webp" />
+            <div class="runner-opts">
+              <label><input id="chkShowWindow" type="checkbox" checked /> 顯示辨識視窗</label>
+              <label><input id="chkLoopVideo" type="checkbox" checked /> 循環播放</label>
+              <label><input id="chkReinitLayout" type="checkbox" /> 重新空場建圖（會覆寫已存排版）</label>
+              <label><input id="chkUseGemini" type="checkbox" /> 使用 Gemini 視覺建圖（外部 AI）</label>
+            </div>
+            <input
+              class="file-input"
+              id="inputGeminiKey"
+              type="password"
+              placeholder="貼上 Gemini API Key（僅存本機瀏覽器，不上傳雲端）"
+              autocomplete="off"
+              style="display: none; margin-top: 4px;"
+            />
+            <div class="runner-actions">
+              <button class="pos-btn primary" id="btnUploadVideo" type="button">上傳並執行</button>
+              <button class="pos-btn" id="btnStopVideo" type="button" disabled>停止辨識</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </aside>
+  </div>
+
+  <script type="module" src="./app.js?v=21"></script>
+</body>
+</html>
