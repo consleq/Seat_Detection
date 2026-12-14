@@ -64,6 +64,8 @@ const els = {
   inputGeminiKey: document.getElementById("inputGeminiKey"),
   btnUploadVideo: document.getElementById("btnUploadVideo"),
   btnStopVideo: document.getElementById("btnStopVideo"),
+  btnCamInit: document.getElementById("btnCamInit"),
+  btnCamStart: document.getElementById("btnCamStart"),
   liveMonitor: document.getElementById("liveMonitor"),
   monitorTitle: document.getElementById("monitorTitle"),
   livePreviewImg: document.getElementById("livePreviewImg"),
@@ -810,6 +812,8 @@ function bindEvents() {
 
   els.btnUploadVideo.addEventListener("click", handleUploadVideo);
   els.btnStopVideo.addEventListener("click", handleStopVideo);
+  if (els.btnCamInit) els.btnCamInit.addEventListener("click", () => handleCameraAction("init"));
+  if (els.btnCamStart) els.btnCamStart.addEventListener("click", () => handleCameraAction("start"));
 
   // 管理員本機暫存 Gemini API Key（僅存於本機瀏覽器 localStorage，絕不寫入 Firestore）
   if (els.inputGeminiKey && els.chkUseGemini) {
@@ -877,8 +881,12 @@ function renderRunnerStatus(info, offline = false) {
     els.runnerStatusText.textContent = "未偵測到本機服務（請執行 web_runner.py）";
     els.btnUploadVideo.disabled = true;
     els.btnStopVideo.disabled = true;
+    if (els.btnCamInit) els.btnCamInit.disabled = true;
+    if (els.btnCamStart) els.btnCamStart.disabled = true;
     return;
   }
+  if (els.btnCamInit) els.btnCamInit.disabled = false;
+  if (els.btnCamStart) els.btnCamStart.disabled = false;
   if (info.image_loaded) {
     els.runnerStatusText.className = "runner-status running";
     els.runnerStatusText.textContent = info.summary || `單圖建圖完成：${info.filename}`;
@@ -975,6 +983,52 @@ async function handleUploadVideo() {
     renderRunnerStatus(data, false);
   } catch (err) {
     renderRunnerStatus({ running: false, last_error: `上傳失敗：${err.message}` }, false);
+  }
+}
+
+async function handleCameraAction(action) {
+  if (
+    state.restaurantId === "test" &&
+    !window.confirm("目前環境為團隊實機（test），確定要寫入 test 嗎？建議改切回 ui_dev。")
+  ) {
+    return;
+  }
+  const reinit = Boolean(els.chkReinitLayout?.checked);
+  const useGemini = Boolean(els.chkUseGemini?.checked);
+  const geminiKey = (els.inputGeminiKey?.value || "").trim();
+  if (useGemini && !geminiKey) {
+    window.alert("已勾選「使用 Gemini 視覺建圖」，請先貼上你的 Gemini API Key（或取消勾選改用本機 YOLO）。");
+    return;
+  }
+
+  const params = new URLSearchParams({
+    restaurant_id: state.restaurantId,
+    camera_id: "1",
+    headless: els.chkShowWindow.checked ? "0" : "1",
+    reinit: reinit ? "1" : "0",
+    use_gemini: useGemini ? "1" : "0",
+  });
+  const reqHeaders = {};
+  if (useGemini && geminiKey) reqHeaders["X-Gemini-Api-Key"] = geminiKey;
+
+  if (els.btnCamInit) els.btnCamInit.disabled = true;
+  if (els.btnCamStart) els.btnCamStart.disabled = true;
+  els.runnerStatusText.className = "runner-status";
+  els.runnerStatusText.textContent =
+    action === "init"
+      ? `正在從 Iriun 鏡頭擷取空場並建圖（${useGemini ? "Gemini" : "YOLO"}）...`
+      : "正在啟動 Iriun 鏡頭即時辨識...";
+
+  try {
+    const resp = await fetch(`${RUNNER_API_BASE}/api/camera/${action}?${params.toString()}`, {
+      method: "POST",
+      headers: reqHeaders,
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    renderRunnerStatus(data, false);
+  } catch (err) {
+    renderRunnerStatus({ running: false, last_error: `鏡頭控制失敗：${err.message}` }, false);
   }
 }
 

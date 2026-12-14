@@ -17,11 +17,13 @@ export const firebaseConfig = {
 };
 
 export const RESTAURANT_ID = "ui_dev";
-export const VENUE_NAME = "學生餐廳即時空位圖";
+export const VENUE_NAME = "社課實驗教室（UI 隔離開發）";
 
 /**
  * [符合 SPEC.md Section 3] 允許進入管理員模式的團隊 Google 信箱白名單（全部小寫）。
  * - 留空陣列 []：任何已登入的 Google 帳號皆可開啟前端管理介面（實際寫入仍由 Firestore Rules 把關）。
  * - 填入組員 Gmail（例如 ["yourname@gmail.com"]）：前端與 Firestore Rules 雙重鎖定白名單。
  */
-export const ADMIN_EMAILS = [];
+export const ADMIN_EMAILS = [
+  
+];
