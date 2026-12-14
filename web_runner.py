@@ -12,6 +12,7 @@ r"""本機影片上傳與辨識控制服務（供 Seat_Detection_Web 管理員�
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -125,6 +126,8 @@ class DetectionManager:
         loop: bool = True,
         headless: bool = False,
         reinit: bool = False,
+        use_gemini: bool = False,
+        gemini_api_key: str = "",
     ) -> dict[str, object]:
         # 若已有進行中的辨識，先優雅停止
         self.stop()
@@ -181,8 +184,13 @@ class DetectionManager:
                     "--restaurant-id",
                     restaurant_id,
                 ]
+                if use_gemini:
+                    init_cmd.append("--use-gemini")
+                sub_env = os.environ.copy()
+                if gemini_api_key:
+                    sub_env["GEMINI_API_KEY"] = gemini_api_key
                 print(f"[web_runner] 空場單幀建圖：{' '.join(init_cmd)}")
-                init_res = subprocess.run(init_cmd, cwd=str(BASE_DIR), capture_output=True, text=True)
+                init_res = subprocess.run(init_cmd, cwd=str(BASE_DIR), env=sub_env, capture_output=True, text=True)
                 if init_res.returncode != 0:
                     err_msg = (init_res.stderr or init_res.stdout or "空場建圖失敗").strip()
                     self._last_error = f"空場單幀建圖失敗：{err_msg[:180]}"
@@ -227,6 +235,8 @@ class DetectionManager:
         display_name: str,
         restaurant_id: str,
         chair_conf: float = 0.20,
+        use_gemini: bool = False,
+        gemini_api_key: str = "",
     ) -> dict[str, object]:
         """針對單張空場照片執行一次建圖並同步至 Firestore（供快速測試不同場地圖）。"""
         self.stop()
@@ -250,8 +260,13 @@ class DetectionManager:
                 "--restaurant-id",
                 restaurant_id,
             ]
+            if use_gemini:
+                init_cmd.append("--use-gemini")
+            sub_env = os.environ.copy()
+            if gemini_api_key:
+                sub_env["GEMINI_API_KEY"] = gemini_api_key
             print(f"[web_runner] 單圖建圖測試：{' '.join(init_cmd)}")
-            init_res = subprocess.run(init_cmd, cwd=str(BASE_DIR), capture_output=True, text=True)
+            init_res = subprocess.run(init_cmd, cwd=str(BASE_DIR), env=sub_env, capture_output=True, text=True)
             if init_res.returncode != 0:
                 err_msg = (init_res.stderr or init_res.stdout or "單圖建圖失敗").strip()
                 self._last_error = f"單圖建圖失敗：{err_msg[:180]}"
@@ -288,7 +303,7 @@ class RunnerHandler(BaseHTTPRequestHandler):
     def _send_cors_headers(self) -> None:
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Gemini-Api-Key")
 
     def _send_json(self, code: int, payload: dict[str, object]) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -365,6 +380,8 @@ class RunnerHandler(BaseHTTPRequestHandler):
             loop = (params.get("loop") or ["1"])[0] != "0"
             headless = (params.get("headless") or ["0"])[0] == "1"
             reinit = (params.get("reinit") or ["0"])[0] == "1"
+            use_gemini = (params.get("use_gemini") or ["0"])[0] == "1"
+            gemini_api_key = (self.headers.get("X-Gemini-Api-Key") or "").strip()
             try:
                 chair_conf = float((params.get("chair_conf") or ["0.20"])[0])
                 if not 0 < chair_conf <= 1:
@@ -400,6 +417,8 @@ class RunnerHandler(BaseHTTPRequestHandler):
                     display_name=safe_name,
                     restaurant_id=restaurant_id,
                     chair_conf=chair_conf,
+                    use_gemini=use_gemini,
+                    gemini_api_key=gemini_api_key,
                 )
             else:
                 status = MANAGER.start_video(
@@ -410,6 +429,8 @@ class RunnerHandler(BaseHTTPRequestHandler):
                     loop=loop,
                     headless=headless,
                     reinit=reinit,
+                    use_gemini=use_gemini,
+                    gemini_api_key=gemini_api_key,
                 )
             self._send_json(200, status)
             return

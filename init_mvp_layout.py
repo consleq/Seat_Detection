@@ -13,8 +13,12 @@ r"""空場單幀建圖工具（Single-Camera Empty-Frame MVP）。
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import math
+import os
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import cv2
@@ -158,6 +162,146 @@ def _merge_fragmented_tables(tables: list[dict], img_w: int, img_h: int) -> list
             out.append(cur)
         boxes = out
     return boxes
+
+
+def _load_gemini_api_key() -> str:
+    """從環境變數或本機 .env 讀取 GEMINI_API_KEY（不印出金鑰內容）。"""
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if key:
+        return key
+    env_file = Path(__file__).resolve().with_name(".env")
+    if env_file.is_file():
+        for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() == "GEMINI_API_KEY":
+                return v.strip().strip('"').strip("'")
+    return ""
+
+
+def detect_empty_scene_with_gemini(frame, gemini_model: str = "gemini-2.5-flash"):
+    """呼叫 Gemini Vision REST API 進行單張空場語意建圖，回傳桌椅外框與語意歸屬桌號。"""
+    api_key = _load_gemini_api_key()
+    if not api_key:
+        raise RuntimeError("未提供 GEMINI_API_KEY，請在管理員網頁輸入或設定於本機 .env。")
+
+    img_h, img_w = frame.shape[:2]
+    # 壓縮至寬度上限 1280 以加速上傳，回傳座標仍依 0..1000 等比例還原至原始解析度
+    send_frame = frame
+    if img_w > 1280:
+        scale = 1280.0 / img_w
+        send_frame = cv2.resize(frame, (1280, round(img_h * scale)))
+    ok_jpg, buf = cv2.imencode(".jpg", send_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    if not ok_jpg:
+        raise RuntimeError("無法編碼空場參考影像。")
+    b64_img = base64.b64encode(buf.tobytes()).decode("ascii")
+
+    prompt = (
+        "You are a restaurant floorplan vision parser. Analyze this empty dining area photo.\n"
+        "Detect EVERY dining table and EVERY individual chair/stool (including transparent acrylic chairs, "
+        "plastic chairs, cushioned chairs, and bar stools).\n"
+        "Do NOT detect chair legs alone as separate chairs, and do NOT merge separate tables across an aisle.\n"
+        "Return ONLY valid JSON with this exact schema:\n"
+        "{\n"
+        '  "tables": [{"id": "T1", "box_2d": [ymin, xmin, ymax, xmax]}],\n'
+        '  "chairs": [{"table_id": "T1", "box_2d": [ymin, xmin, ymax, xmax]}]\n'
+        "}\n"
+        "All box_2d coordinates MUST be integers in [0, 1000] normalized to image height (ymin, ymax) and width (xmin, xmax).\n"
+        "Assign each chair's table_id to the exact table it belongs to (use \"\" if no table)."
+    )
+
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {"text": prompt},
+                    {"inline_data": {"mime_type": "image/jpeg", "data": b64_img}},
+                ]
+            }
+        ],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "temperature": 0.1,
+        },
+    }
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{gemini_model}:generateContent"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            raw_body = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            err_json = json.loads(exc.read().decode("utf-8", errors="ignore"))
+            detail = err_json.get("error", {}).get("message", "")
+        except Exception:
+            pass
+        raise RuntimeError(f"Gemini API 錯誤（HTTP {exc.code}）：{detail or exc.reason}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"無法連線 Gemini API：{exc.reason}") from exc
+
+    data = json.loads(raw_body)
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise RuntimeError("Gemini API 未回傳任何偵測結果。")
+    parts = candidates[0].get("content", {}).get("parts") or []
+    text = "".join(p.get("text", "") for p in parts).strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        if text.startswith("json"):
+            text = text[4:].strip()
+    parsed = json.loads(text)
+
+    def _norm_to_xyxy(box_2d):
+        if not isinstance(box_2d, (list, tuple)) or len(box_2d) != 4:
+            return None
+        y1, x1, y2, x2 = [float(v) for v in box_2d]
+        px1 = max(0.0, min(img_w - 2.0, (x1 / 1000.0) * img_w))
+        py1 = max(0.0, min(img_h - 2.0, (y1 / 1000.0) * img_h))
+        px2 = max(px1 + 1.0, min(img_w - 1.0, (x2 / 1000.0) * img_w))
+        py2 = max(py1 + 1.0, min(img_h - 1.0, (y2 / 1000.0) * img_h))
+        return [px1, py1, px2, py2]
+
+    tables = []
+    for idx, t in enumerate(parsed.get("tables") or [], start=1):
+        xyxy = _norm_to_xyxy(t.get("box_2d"))
+        if xyxy is None:
+            continue
+        bw, bh = xyxy[2] - xyxy[0], xyxy[3] - xyxy[1]
+        if bw < 40 or bh < 16:
+            continue
+        tables.append({"id": str(t.get("id") or f"T{idx}"), "box": xyxy, "conf": 0.95})
+
+    raw_chairs = []
+    for c in parsed.get("chairs") or []:
+        xyxy = _norm_to_xyxy(c.get("box_2d"))
+        if xyxy is None:
+            continue
+        if _is_valid_chair_box(xyxy, img_w, img_h):
+            raw_chairs.append({
+                "box": xyxy,
+                "conf": 0.95,
+                "hint_table_id": str(c.get("table_id") or "").strip(),
+            })
+
+    chairs = _dedup_boxes(raw_chairs, iou_th=0.45, containment_th=0.70)
+    if not tables and chairs:
+        xs = [c["box"][0] for c in chairs] + [c["box"][2] for c in chairs]
+        ys = [c["box"][1] for c in chairs] + [c["box"][3] for c in chairs]
+        tables = [{"id": "T1", "box": [min(xs), min(ys), max(xs), max(ys)], "conf": 1.0}]
+
+    return tables, chairs, img_w, img_h
 
 
 def detect_empty_scene(frame, model_path: str, chair_conf: float, table_conf: float, use_enhanced: bool = True):
@@ -370,6 +514,7 @@ def build_2d_floorplan(tables: list[dict], chairs: list[dict], img_w: int, img_h
         })
 
     orphans = []
+    tbl_by_id = {t["id"]: t for t in tbl_nodes}
     for ch in chairs:
         bx1, by1, bx2, by2 = ch["box"]
         scx = (bx1 + bx2) / 2.0
@@ -377,6 +522,12 @@ def build_2d_floorplan(tables: list[dict], chairs: list[dict], img_w: int, img_h
         sbw = max(24.0, float(bx2 - bx1))
         sbh = max(24.0, float(by2 - by1))
         seat_item = {"box": ch["box"], "scx": scx, "scy": scy, "bh": sbh}
+
+        # 若外部 VLM（Gemini）已給出有效語意歸屬桌號，優先沿用該桌歸屬
+        hint_tid = ch.get("hint_table_id", "")
+        if hint_tid and hint_tid in tbl_by_id:
+            tbl_by_id[hint_tid]["seats"].append(seat_item)
+            continue
 
         if tbl_nodes:
             # 依加權桌緣最短距離找歸屬桌子，垂直距離加權 2.2 倍避免前後平行桌互搶椅子
@@ -678,6 +829,8 @@ def parse_args():
     parser.add_argument("--camera-id", type=int, default=CAMERA_ID, help=f"搭配 --camera 使用的相機編號（預設 {CAMERA_ID}）")
     parser.add_argument("--frame-index", type=int, default=0, help="若為影片，擷取第幾幀作為空場基準（預設 0）")
     parser.add_argument("--model", default="yolov8m.pt", help="YOLO 偵測模型（預設 yolov8m.pt）")
+    parser.add_argument("--use-gemini", action="store_true", help="改用 Gemini Vision API 進行空場語意建圖（需設定 GEMINI_API_KEY）")
+    parser.add_argument("--gemini-model", default="gemini-2.5-flash", help="Gemini 視覺模型名稱（預設 gemini-2.5-flash）")
     parser.add_argument("--chair-conf", type=float, default=0.20, help="椅子偵測信心門檻")
     parser.add_argument("--table-conf", type=float, default=0.20, help="桌子偵測信心門檻")
     parser.add_argument("--output", type=Path, default=Path("mvp_seats.json"), help="輸出固定座位設定檔路徑")
@@ -698,7 +851,10 @@ def main() -> None:
     else:
         frame = _load_reference_frame(args.source, args.frame_index)
         source_name = str(args.source.name)
-    tables, chairs, img_w, img_h = detect_empty_scene(frame, args.model, args.chair_conf, args.table_conf)
+    if args.use_gemini:
+        tables, chairs, img_w, img_h = detect_empty_scene_with_gemini(frame, args.gemini_model)
+    else:
+        tables, chairs, img_w, img_h = detect_empty_scene(frame, args.model, args.chair_conf, args.table_conf)
     out_tables, out_seats, chair_w, chair_h = build_2d_floorplan(tables, chairs, img_w, img_h)
     overlaps = verify_zero_overlap(out_tables, out_seats, chair_w, chair_h)
 
