@@ -434,7 +434,7 @@ def detect_empty_scene(frame, model_path: str, chair_conf: float, table_conf: fl
 
 
 def _split_and_sort_by_axis(seats: list[dict], ref_cx: float, ref_cy: float, vertical: bool):
-    """依椅子群自身中心分出真實遠側（上排）與近側（下排），並嚴格由左至右排序，避免受桌框高度偏差造成跳號。"""
+    """依椅子群自身中心分出真實遠側（上排）與近側（下排）；若全數椅子原本就在同一單排（如教室單側桌、吧台），絕不硬拆成兩排。"""
     if len(seats) <= 1:
         if vertical:
             left = [s for s in seats if s["scx"] <= ref_cx]
@@ -444,13 +444,26 @@ def _split_and_sort_by_axis(seats: list[dict], ref_cx: float, ref_cy: float, ver
         bot = [s for s in seats if s["scy"] >= ref_cy]
         return top, bot
 
+    hs = sorted(s.get("bh", 60.0) for s in seats)
+    med_h = hs[len(hs) // 2]
+
     if vertical:
-        mx = sum(s["scx"] for s in seats) / len(seats)
+        xs = [s["scx"] for s in seats]
+        mx = sum(xs) / len(xs)
+        # 若所有椅子的 X 跨度小於半張椅高，代表全在同一側（單排），整排歸同側不硬拆
+        if (max(xs) - min(xs)) < max(36.0, med_h * 0.45):
+            ordered = sorted(seats, key=lambda s: s["scy"])
+            return (ordered, []) if mx <= ref_cx else ([], ordered)
         left = sorted([s for s in seats if s["scx"] <= mx], key=lambda s: s["scy"])
         right = sorted([s for s in seats if s["scx"] > mx], key=lambda s: s["scy"])
         return left, right
 
-    my = sum(s["scy"] for s in seats) / len(seats)
+    ys = [s["scy"] for s in seats]
+    my = sum(ys) / len(ys)
+    # 若所有椅子的 Y 跨度小於半張椅高（例如教室單排 4 張椅只差 3 px），全部保留在同一排，不硬拆到桌子對面
+    if (max(ys) - min(ys)) < max(36.0, med_h * 0.45):
+        ordered = sorted(seats, key=lambda s: s["scx"])
+        return (ordered, []) if my < ref_cy else ([], ordered)
     top = sorted([s for s in seats if s["scy"] < my], key=lambda s: s["scx"])
     bot = sorted([s for s in seats if s["scy"] >= my], key=lambda s: s["scx"])
     return top, bot
