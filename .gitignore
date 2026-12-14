@@ -6,8 +6,8 @@ temp_seats.json.tmp
 Seat ROI Selector.png
 pose_seat_detection_backup.py
 backup_before_flow/
-yolov8n-pose.pt
-yolov8n.pt
+*.pt
+.env
 restaurant-seats-firebase-adminsdk-fbsvc-6476a323fd.json
 
 # 訓練用資料與輸出（不進 git）

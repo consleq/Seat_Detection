@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>實景照片對照視窗｜座位定位</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700&family=Noto+Sans+TC:wght@400;500;700&display=swap"
+    rel="stylesheet"
+  />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: "Inter", "Noto Sans TC", sans-serif;
+      background: #14171c;
+      color: #f1f5f9;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 18px;
+      background: #1c2128;
+      border-bottom: 1px solid #2d333b;
+      flex-wrap: wrap;
+    }
+    .title-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .title-group h1 {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+    }
+    .env-pill {
+      font-size: 12px;
+      padding: 3px 8px;
+      border-radius: 4px;
+      background: #2b323c;
+      color: #cbd5e1;
+    }
+    .selection-bar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 13px;
+    }
+    .status-pill {
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-weight: 600;
+      font-size: 12px;
+      background: #334155;
+      color: #e2e8f0;
+    }
+    .status-pill.available { background: #14532d; color: #86efac; }
+    .status-pill.occupied { background: #475569; color: #f8fafc; }
+    .status-pill.checking { background: #713f12; color: #fde047; }
+    .btn-clear {
+      border: 1px solid #475569;
+      background: transparent;
+      color: #e2e8f0;
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .btn-clear:hover { background: #2d333b; }
+    .stage-wrap {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      overflow: auto;
+    }
+    .photo-box {
+      position: relative;
+      max-width: 100%;
+      max-height: calc(100vh - 90px);
+      border: 1px solid #2d333b;
+      border-radius: 8px;
+      overflow: hidden;
+      background: #0d1117;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    }
+    .photo-box img {
+      display: block;
+      max-width: 100%;
+      max-height: calc(100vh - 92px);
+      width: auto;
+      height: auto;
+      user-select: none;
+    }
+    .photo-box svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+    }
+    .seat-hit {
+      cursor: pointer;
+      transition: opacity 0.15s ease;
+    }
+    .seat-hit:hover rect.box-outline {
+      stroke-width: 4;
+    }
+    .empty-msg {
+      padding: 48px 24px;
+      text-align: center;
+      color: #94a3b8;
+      font-size: 14px;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="title-group">
+      <h1>實景照片對照視窗</h1>
+      <span class="env-pill" id="envLabel">restaurants/ui_dev</span>
+    </div>
+    <div class="selection-bar">
+      <span id="selectedInfo">點選主畫面 2D 座位，或直接點擊下方照片中的椅子</span>
+      <span class="status-pill" id="selectedStatus" style="display: none;">空位</span>
+      <button class="btn-clear" id="btnClearSelect" type="button" style="display: none;">取消選取</button>
+    </div>
+  </header>
+
+  <main class="stage-wrap">
+    <div class="photo-box" id="photoBox">
+      <img id="refPhoto" alt="空場實景基準圖" />
+      <svg id="overlaySvg" viewBox="0 0 1280 720" preserveAspectRatio="none"></svg>
+      <div class="empty-msg" id="emptyMsg" style="display: none;">
+        尚未載入空場基準照片。請先於管理員模式上傳影片或執行 init_mvp_layout.py。
+      </div>
+    </div>
+  </main>
+
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.5/firebase-app.js";
+    import {
+      collection,
+      doc,
+      getFirestore,
+      onSnapshot,
+    } from "https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore.js";
+    import { RESTAURANT_ID, firebaseConfig } from "./firebase-config.js";
+
+    const RUNNER_API_BASE = "http://127.0.0.1:8001";
+    const channel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("seat-detection-sync") : null;
+
+    const params = new URLSearchParams(window.location.search);
+    const state = {
+      restaurantId: params.get("restaurant_id") || RESTAURANT_ID || "ui_dev",
+      selectedSeatId: params.get("seat_id") || null,
+      imageSize: { width: 1280, height: 720 },
+      refUpdatedAt: 0,
+      seats: {},
+      unsubMeta: null,
+      unsubSeats: null,
+    };
+
+    const els = {
+      envLabel: document.getElementById("envLabel"),
+      selectedInfo: document.getElementById("selectedInfo"),
+      selectedStatus: document.getElementById("selectedStatus"),
+      btnClearSelect: document.getElementById("btnClearSelect"),
+      refPhoto: document.getElementById("refPhoto"),
+      overlaySvg: document.getElementById("overlaySvg"),
+      emptyMsg: document.getElementById("emptyMsg"),
+    };
+
+    function normalizeStatus(seat) {
+      if (seat.status === true || seat.status === "occupied") return "occupied";
+      if (seat.status === false || seat.status === "available") return "available";
+      return "checking";
+    }
+
+    function statusText(st) {
+      if (st === "available") return "空位";
+      if (st === "occupied") return "有人";
+      return "確認中";
+    }
+
+    function statusColor(st) {
+      if (st === "available") return "#22c55e";
+      if (st === "occupied") return "#94a3b8";
+      return "#f59e0b";
+    }
+
+    function loadReferencePhoto() {
+      const bust = state.refUpdatedAt || Date.now();
+      const localApiUrl = `${RUNNER_API_BASE}/api/reference.jpg?v=${bust}`;
+      const staticFallbackUrl = `./reference_frame.jpg?v=${bust}`;
+      let triedFallback = false;
+
+      els.emptyMsg.style.display = "none";
+      els.refPhoto.style.display = "block";
+
+      els.refPhoto.onload = () => {
+        if (els.refPhoto.naturalWidth > 0 && els.refPhoto.naturalHeight > 0) {
+          if (!state.imageSize.fromFirestore) {
+            state.imageSize = {
+              width: els.refPhoto.naturalWidth,
+              height: els.refPhoto.naturalHeight,
+              fromFirestore: false,
+            };
+          }
+          renderOverlay();
+        }
+      };
+
+      els.refPhoto.onerror = () => {
+        if (!triedFallback) {
+          triedFallback = true;
+          els.refPhoto.src = staticFallbackUrl;
+        } else {
+          els.refPhoto.style.display = "none";
+          els.emptyMsg.style.display = "block";
+        }
+      };
+
+      // 本機開發優先讀 web_runner 最新建圖（解決換影片錯位風險）；離線或 GitHub Pages 自動回退靜態基準圖
+      if (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1") {
+        els.refPhoto.src = localApiUrl;
+      } else {
+        triedFallback = true;
+        els.refPhoto.src = staticFallbackUrl;
+      }
+    }
+
+    function createSvgEl(tag, attrs = {}) {
+      const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        el.setAttribute(k, String(v));
+      }
+      return el;
+    }
+
+    function selectSeat(seatId, broadcast = true) {
+      state.selectedSeatId = seatId || null;
+      renderOverlay();
+      if (broadcast && channel) {
+        channel.postMessage({ type: "select", seatId: state.selectedSeatId });
+      }
+    }
+
+    function renderOverlay() {
+      const W = state.imageSize.width || 1280;
+      const H = state.imageSize.height || 720;
+      els.overlaySvg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+      els.overlaySvg.innerHTML = "";
+
+      const entries = Object.entries(state.seats).filter(([, s]) => s.box && typeof s.box.x1 === "number");
+      const selected = state.selectedSeatId && state.seats[state.selectedSeatId]?.box
+        ? state.seats[state.selectedSeatId]
+        : null;
+
+      if (selected) {
+        const st = normalizeStatus(selected);
+        els.selectedInfo.textContent = `目前定位：${selected.label || selected.id}（${selected.id}）`;
+        els.selectedStatus.textContent = statusText(st);
+        els.selectedStatus.className = `status-pill ${st}`;
+        els.selectedStatus.style.display = "inline-block";
+        els.btnClearSelect.style.display = "inline-block";
+
+        // 暗化非選中區域，在選中椅子位置挖出高亮聚光窗口
+        const defs = createSvgEl("defs");
+        const mask = createSvgEl("mask", { id: "spotMask" });
+        mask.appendChild(createSvgEl("rect", { x: 0, y: 0, width: W, height: H, fill: "white" }));
+        const pad = 8;
+        const bx = Math.max(0, selected.box.x1 - pad);
+        const by = Math.max(0, selected.box.y1 - pad);
+        const bw = Math.min(W - bx, selected.box.x2 - selected.box.x1 + pad * 2);
+        const bh = Math.min(H - by, selected.box.y2 - selected.box.y1 + pad * 2);
+        mask.appendChild(createSvgEl("rect", { x: bx, y: by, width: bw, height: bh, rx: 8, fill: "black" }));
+        defs.appendChild(mask);
+        els.overlaySvg.appendChild(defs);
+
+        els.overlaySvg.appendChild(
+          createSvgEl("rect", {
+            x: 0,
+            y: 0,
+            width: W,
+            height: H,
+            fill: "rgba(10, 14, 22, 0.62)",
+            mask: "url(#spotMask)",
+          })
+        );
+      } else {
+        els.selectedInfo.textContent = "點選主畫面 2D 座位，或直接點擊下方照片中的椅子";
+        els.selectedStatus.style.display = "none";
+        els.btnClearSelect.style.display = "none";
+      }
+
+      // 繪製所有座位框（可點擊反向高亮主頁面 2D 座位）
+      entries.forEach(([seatId, seat]) => {
+        const isSel = seatId === state.selectedSeatId;
+        const st = normalizeStatus(seat);
+        const color = isSel ? "#f59e0b" : statusColor(st);
+        const { x1, y1, x2, y2 } = seat.box;
+        const bw = Math.max(4, x2 - x1);
+        const bh = Math.max(4, y2 - y1);
+
+        const g = createSvgEl("g", {
+          class: "seat-hit",
+          opacity: selected && !isSel ? "0.35" : "1",
+        });
+
+        g.appendChild(
+          createSvgEl("rect", {
+            class: "box-outline",
+            x: x1,
+            y: y1,
+            width: bw,
+            height: bh,
+            rx: 4,
+            fill: isSel ? "rgba(245, 158, 11, 0.14)" : "rgba(255, 255, 255, 0.04)",
+            stroke: color,
+            "stroke-width": isSel ? 5 : 2.5,
+          })
+        );
+
+        const labelStr = seat.label || seatId;
+        const tagW = Math.max(46, labelStr.length * 12 + (isSel ? 54 : 14));
+        const tagH = isSel ? 30 : 22;
+        const tagY = y1 >= tagH + 6 ? y1 - tagH - 4 : y1 + 4;
+        const tagX = Math.max(4, Math.min(W - tagW - 4, x1));
+
+        g.appendChild(
+          createSvgEl("rect", {
+            x: tagX,
+            y: tagY,
+            width: tagW,
+            height: tagH,
+            rx: 4,
+            fill: isSel ? "#f59e0b" : "rgba(15, 23, 42, 0.82)",
+          })
+        );
+
+        const textEl = createSvgEl("text", {
+          x: tagX + tagW / 2,
+          y: tagY + tagH * 0.68,
+          "text-anchor": "middle",
+          fill: isSel ? "#111827" : "#f8fafc",
+          "font-size": isSel ? 16 : 13,
+          "font-weight": "700",
+        });
+        textEl.textContent = isSel ? `${labelStr}｜${statusText(st)}` : labelStr;
+        g.appendChild(textEl);
+
+        g.addEventListener("click", () => selectSeat(seatId, true));
+        els.overlaySvg.appendChild(g);
+      });
+    }
+
+    function subscribe(db, restaurantId) {
+      if (state.unsubMeta) state.unsubMeta();
+      if (state.unsubSeats) state.unsubSeats();
+      state.restaurantId = restaurantId;
+      els.envLabel.textContent = `restaurants/${restaurantId}`;
+
+      state.unsubMeta = onSnapshot(doc(db, "restaurants", restaurantId), (snap) => {
+        const data = snap.exists() ? snap.data() || {} : {};
+        if (data.image_size && data.image_size.width > 0 && data.image_size.height > 0) {
+          state.imageSize = {
+            width: data.image_size.width,
+            height: data.image_size.height,
+            fromFirestore: true,
+          };
+        }
+        const nextRefTs = Number(data.ref_updated_at || 0);
+        if (nextRefTs !== state.refUpdatedAt || !els.refPhoto.getAttribute("src")) {
+          state.refUpdatedAt = nextRefTs;
+          loadReferencePhoto();
+        }
+        renderOverlay();
+      });
+
+      state.unsubSeats = onSnapshot(collection(db, "restaurants", restaurantId, "seats"), (snap) => {
+        const next = {};
+        snap.forEach((d) => {
+          next[d.id] = { id: d.id, ...(d.data() || {}) };
+        });
+        state.seats = next;
+        renderOverlay();
+      });
+    }
+
+    const app = initializeApp(firebaseConfig);
+    const db = getFirestore(app);
+    subscribe(db, state.restaurantId);
+
+    els.btnClearSelect.addEventListener("click", () => selectSeat(null, true));
+
+    if (channel) {
+      channel.addEventListener("message", (ev) => {
+        const msg = ev.data || {};
+        if (msg.type === "select") {
+          selectSeat(msg.seatId, false);
+        } else if (msg.type === "env" && msg.restaurantId && msg.restaurantId !== state.restaurantId) {
+          state.selectedSeatId = null;
+          subscribe(db, msg.restaurantId);
+        } else if (msg.type === "sync") {
+          if (msg.restaurantId && msg.restaurantId !== state.restaurantId) {
+            subscribe(db, msg.restaurantId);
+          }
+          if (msg.selectedSeatId !== undefined) {
+            selectSeat(msg.selectedSeatId, false);
+          }
+        }
+      });
+      channel.postMessage({ type: "hello" });
+    }
+  </script>
+</body>
+</html>
