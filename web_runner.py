@@ -284,6 +284,140 @@ class DetectionManager:
                 "summary": summary,
             }
 
+    def init_from_camera(
+        self,
+        restaurant_id: str,
+        camera_id: int = 1,
+        chair_conf: float = 0.20,
+        use_gemini: bool = False,
+        gemini_api_key: str = "",
+    ) -> dict[str, object]:
+        """從實體 Webcam（Iriun）擷取一張空場畫面建圖並同步至 Firestore。"""
+        self.stop()
+        with self._lock:
+            UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+            chair_model = str(BASE_DIR / "yolov8m.pt") if (BASE_DIR / "yolov8m.pt").is_file() else "yolov8n.pt"
+            init_cmd = [
+                sys.executable,
+                str(INIT_SCRIPT),
+                "--camera",
+                "--camera-id",
+                str(camera_id),
+                "--model",
+                chair_model,
+                "--chair-conf",
+                str(chair_conf),
+                "--output",
+                str(MVP_SEATS_FILE),
+                "--ref-image",
+                str(REF_IMAGE_FILE),
+                "--upload",
+                "--restaurant-id",
+                restaurant_id,
+            ]
+            if use_gemini:
+                init_cmd.append("--use-gemini")
+            sub_env = os.environ.copy()
+            if gemini_api_key:
+                sub_env["GEMINI_API_KEY"] = gemini_api_key
+            print(f"[web_runner] 實體鏡頭空場建圖：{' '.join(init_cmd)}")
+            init_res = subprocess.run(init_cmd, cwd=str(BASE_DIR), env=sub_env, capture_output=True, text=True)
+            if init_res.returncode != 0:
+                raw_err = (init_res.stderr or init_res.stdout or "鏡頭建圖失敗").strip()
+                last_line = [ln.strip() for ln in raw_err.splitlines() if ln.strip()][-1]
+                self._last_error = f"鏡頭空場建圖失敗：{last_line[:220]}"
+                return self._status_dict_locked()
+            summary = "｜".join(line.strip() for line in init_res.stdout.splitlines() if line.strip())
+            print(summary)
+            self._last_error = None
+            return {
+                **self._status_dict_locked(),
+                "image_loaded": True,
+                "filename": f"Webcam #{camera_id}",
+                "restaurant_id": restaurant_id,
+                "summary": summary,
+            }
+
+    def start_camera(
+        self,
+        restaurant_id: str,
+        camera_id: int = 1,
+        headless: bool = False,
+        reinit: bool = False,
+        use_gemini: bool = False,
+        gemini_api_key: str = "",
+    ) -> dict[str, object]:
+        """以固定座位模式啟動實體 Webcam（Iriun）即時辨識。"""
+        self.stop()
+        with self._lock:
+            UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+            stop_file = UPLOAD_DIR / f"stop_{int(time.time() * 1000)}.flag"
+            if stop_file.exists():
+                stop_file.unlink()
+
+            seats_file: Path | None = None
+            if not reinit:
+                for candidate in (MVP_SEATS_FILE, DEFAULT_SEATS_FILE):
+                    if candidate.is_file():
+                        seats_file = candidate
+                        break
+
+            if seats_file is None:
+                chair_model = str(BASE_DIR / "yolov8m.pt") if (BASE_DIR / "yolov8m.pt").is_file() else "yolov8n.pt"
+                init_cmd = [
+                    sys.executable,
+                    str(INIT_SCRIPT),
+                    "--camera",
+                    "--camera-id",
+                    str(camera_id),
+                    "--model",
+                    chair_model,
+                    "--output",
+                    str(MVP_SEATS_FILE),
+                    "--ref-image",
+                    str(REF_IMAGE_FILE),
+                    "--upload",
+                    "--restaurant-id",
+                    restaurant_id,
+                ]
+                if use_gemini:
+                    init_cmd.append("--use-gemini")
+                sub_env = os.environ.copy()
+                if gemini_api_key:
+                    sub_env["GEMINI_API_KEY"] = gemini_api_key
+                print(f"[web_runner] 鏡頭啟動前先空場建圖：{' '.join(init_cmd)}")
+                init_res = subprocess.run(init_cmd, cwd=str(BASE_DIR), env=sub_env, capture_output=True, text=True)
+                if init_res.returncode != 0:
+                    raw_err = (init_res.stderr or init_res.stdout or "鏡頭建圖失敗").strip()
+                    last_line = [ln.strip() for ln in raw_err.splitlines() if ln.strip()][-1]
+                    self._last_error = f"鏡頭空場建圖失敗：{last_line[:220]}"
+                    return self._status_dict_locked()
+                seats_file = MVP_SEATS_FILE
+
+            cmd = [
+                sys.executable,
+                str(MAIN_SCRIPT),
+                "--seats",
+                str(seats_file),
+                "--restaurant-id",
+                restaurant_id,
+                "--stop-file",
+                str(stop_file),
+                "--preview-file",
+                str(PREVIEW_FILE),
+            ]
+            if headless:
+                cmd.append("--headless")
+
+            print(f"[web_runner] 啟動實體鏡頭即時辨識：{' '.join(cmd)}")
+            self._proc = subprocess.Popen(cmd, cwd=str(BASE_DIR))
+            self._stop_file = stop_file
+            self._filename = f"Webcam #{camera_id}"
+            self._restaurant_id = restaurant_id
+            self._started_at = int(time.time())
+            self._last_error = None
+            return self._status_dict_locked()
+
 
 MANAGER = DetectionManager()
 
@@ -373,6 +507,36 @@ class RunnerHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/api/stop":
             self._send_json(200, MANAGER.stop())
+            return
+
+        if parsed.path in ("/api/camera/init", "/api/camera/start"):
+            params = urllib.parse.parse_qs(parsed.query)
+            restaurant_id = (params.get("restaurant_id") or ["ui_dev"])[0].strip() or "ui_dev"
+            headless = (params.get("headless") or ["0"])[0] == "1"
+            reinit = (params.get("reinit") or ["0"])[0] == "1"
+            use_gemini = (params.get("use_gemini") or ["0"])[0] == "1"
+            gemini_api_key = (self.headers.get("X-Gemini-Api-Key") or "").strip()
+            try:
+                camera_id = int((params.get("camera_id") or ["1"])[0])
+            except ValueError:
+                camera_id = 1
+            if parsed.path == "/api/camera/init":
+                status = MANAGER.init_from_camera(
+                    restaurant_id=restaurant_id,
+                    camera_id=camera_id,
+                    use_gemini=use_gemini,
+                    gemini_api_key=gemini_api_key,
+                )
+            else:
+                status = MANAGER.start_camera(
+                    restaurant_id=restaurant_id,
+                    camera_id=camera_id,
+                    headless=headless,
+                    reinit=reinit,
+                    use_gemini=use_gemini,
+                    gemini_api_key=gemini_api_key,
+                )
+            self._send_json(200, status)
             return
 
         if parsed.path == "/api/upload":
