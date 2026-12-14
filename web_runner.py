@@ -192,8 +192,9 @@ class DetectionManager:
                 print(f"[web_runner] 空場單幀建圖：{' '.join(init_cmd)}")
                 init_res = subprocess.run(init_cmd, cwd=str(BASE_DIR), env=sub_env, capture_output=True, text=True)
                 if init_res.returncode != 0:
-                    err_msg = (init_res.stderr or init_res.stdout or "空場建圖失敗").strip()
-                    self._last_error = f"空場單幀建圖失敗：{err_msg[:180]}"
+                    raw_err = (init_res.stderr or init_res.stdout or "空場建圖失敗").strip()
+                    last_line = [ln.strip() for ln in raw_err.splitlines() if ln.strip()][-1]
+                    self._last_error = f"空場單幀建圖失敗：{last_line[:220]}"
                     return self._status_dict_locked()
                 print(init_res.stdout.strip())
                 seats_file = MVP_SEATS_FILE
@@ -268,8 +269,9 @@ class DetectionManager:
             print(f"[web_runner] 單圖建圖測試：{' '.join(init_cmd)}")
             init_res = subprocess.run(init_cmd, cwd=str(BASE_DIR), env=sub_env, capture_output=True, text=True)
             if init_res.returncode != 0:
-                err_msg = (init_res.stderr or init_res.stdout or "單圖建圖失敗").strip()
-                self._last_error = f"單圖建圖失敗：{err_msg[:180]}"
+                raw_err = (init_res.stderr or init_res.stdout or "單圖建圖失敗").strip()
+                last_line = [ln.strip() for ln in raw_err.splitlines() if ln.strip()][-1]
+                self._last_error = f"單圖建圖失敗：{last_line[:220]}"
                 return self._status_dict_locked()
             summary = "｜".join(line.strip() for line in init_res.stdout.splitlines() if line.strip())
             print(summary)

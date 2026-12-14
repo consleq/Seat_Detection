@@ -224,6 +224,7 @@ def detect_empty_scene_with_gemini(frame, gemini_model: str = "gemini-2.5-flash"
         "generationConfig": {
             "responseMimeType": "application/json",
             "temperature": 0.1,
+            "thinkingConfig": {"thinkingBudget": 0},
         },
     }
 
@@ -238,7 +239,7 @@ def detect_empty_scene_with_gemini(frame, gemini_model: str = "gemini-2.5-flash"
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=45) as resp:
+        with urllib.request.urlopen(req, timeout=60) as resp:
             raw_body = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         detail = ""
@@ -250,6 +251,8 @@ def detect_empty_scene_with_gemini(frame, gemini_model: str = "gemini-2.5-flash"
         raise RuntimeError(f"Gemini API 錯誤（HTTP {exc.code}）：{detail or exc.reason}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"無法連線 Gemini API：{exc.reason}") from exc
+    except TimeoutError as exc:
+        raise RuntimeError("Gemini API 回應逾時（超過 60 秒），請稍後重試。") from exc
 
     data = json.loads(raw_body)
     candidates = data.get("candidates") or []
@@ -878,4 +881,10 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+
+    try:
+        main()
+    except Exception as exc:
+        print(f"錯誤：{exc}", file=sys.stderr)
+        raise SystemExit(1)
