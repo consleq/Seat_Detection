@@ -21,6 +21,7 @@ WINDOW = "Restaurant Seat Detection"
 TEMP_SEATS_PATH = Path(__file__).resolve().with_name("temp_seats.json")
 SNAPSHOT_INTERVAL = 0.5
 FIREBASE_INTERVAL = 1.0
+HEARTBEAT_INTERVAL = 15.0
 JOINT_MARKERS = (
     (11, "L Hip", (0, 255, 255)),
     (12, "R Hip", (0, 255, 255)),
@@ -47,6 +48,14 @@ def parse_args():
     parser.add_argument("--movement-threshold", type=float, default=0.12,
                         help="顯示 Moving 所需的中心位移與人體框高度比（預設 0.12）")
     parser.add_argument("--no-firebase", action="store_true", help="只執行本機辨識")
+    parser.add_argument("--restaurant-id", default="test",
+                        help="Firestore 餐廳文件 ID（預設 test，UI 隔離開發可用 ui_dev）")
+    parser.add_argument("--video", type=Path, default=None,
+                        help="改用影片檔案（.mp4 等）取代實體鏡頭進行網頁模擬測試")
+    parser.add_argument("--loop", action="store_true", help="搭配 --video 循環播放")
+    parser.add_argument("--headless", action="store_true", help="不開啟 OpenCV 視窗")
+    parser.add_argument("--stop-file", type=Path, default=None, help="偵測到此檔案時優雅停止")
+    parser.add_argument("--preview-file", type=Path, default=None, help="定期輸出 JPEG 預覽幀供網頁顯示")
     args = parser.parse_args()
     # conf 是模型對人體偵測的信心
     # 拒絕超出範圍的數值, 以及 NaN 或無限大
@@ -75,7 +84,7 @@ def load_fixed_config(path):
     return config, load_seats(path, width, height), width, height
 
 
-def connect_firebase():
+def connect_firebase(restaurant_id="test"):
     try:
         import firebase_sync
     except ModuleNotFoundError as exc:
@@ -84,7 +93,9 @@ def connect_firebase():
         print("未安裝 firebase-admin，使用本機辨識。")
         return None, None
     try:
-        return firebase_sync, firebase_sync.init_firebase()
+        rest = firebase_sync.init_firebase(restaurant_id=restaurant_id)
+        print(f"已連線 Firestore：restaurants/{restaurant_id}/seats")
+        return firebase_sync, rest
     except FileNotFoundError:
         print("找不到 Firebase 憑證，使用本機辨識。")
         return None, None
@@ -122,35 +133,68 @@ def main():
         )
         if chair_class is None:
             raise ValueError("椅子偵測模型缺少 chair 類別。")
-    firebase, rest = (None, None) if args.no_firebase else connect_firebase()
+    firebase, rest = (None, None) if args.no_firebase else connect_firebase(args.restaurant_id)
     stable_seats = StableSeats() if live and firebase else None
     session_id = uuid4().hex
     published = {}
     fixed_published = False
+    fixed_status_cache = {}
     latest_snapshot = saved_snapshot = None
-    last_snapshot_at = last_sync_at = -math.inf
+    last_snapshot_at = last_sync_at = last_preview_at = last_heartbeat_at = -math.inf
 
-    # 3. 透過 Windows DirectShow 開啟與框選工具相同編號的相機
-    cap = cv2.VideoCapture(CAMERA_ID, cv2.CAP_DSHOW)
+    # 3. 開啟影片檔或透過 Windows DirectShow 開啟與框選工具相同編號的相機
+    using_video = args.video is not None
+    video_frame_interval = 0.0
+    if using_video:
+        if not args.video.is_file():
+            raise ValueError(f"找不到影片檔案：{args.video}")
+        cap = cv2.VideoCapture(str(args.video))
+        src_fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+        video_frame_interval = 1.0 / src_fps if src_fps > 0 else (1.0 / 24.0)
+    else:
+        cap = cv2.VideoCapture(CAMERA_ID, cv2.CAP_DSHOW)
     try:
         if not cap.isOpened():
+            if using_video:
+                raise RuntimeError(f"無法開啟影片檔案：{args.video}")
             raise RuntimeError(f"無法開啟相機 {CAMERA_ID}，請修改 seat_selector.py 的 CAMERA_ID 後重試。")
         if not live:
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+            if not using_video:
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
             if firebase:
                 firebase.upload_seats(rest, config)
                 fixed_published = True
-        cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
+        if not args.headless:
+            cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
+        if firebase and rest is not None:
+            firebase.update_heartbeat(rest, "online")
+            last_heartbeat_at = time.monotonic()
         print("即時椅子偵測" if live else f"已載入 {len(fixed_seats)} 個固定座位。")
         occupy_rule = f"坐姿持續 {args.occupy_seconds:g} 秒" if args.occupy_seconds else "偵測到坐姿立即"
         print(f"座位內{occupy_rule}判為占用，連續無人 {args.empty_seconds:g} 秒判為空位。")
         print("按 Q / Esc 或關閉視窗結束。")
+        next_frame_at = time.monotonic()
         while True:
+            if args.stop_file is not None and args.stop_file.exists():
+                print("收到停止訊號，正在優雅結束。")
+                break
+            if using_video and video_frame_interval > 0:
+                now_t = time.monotonic()
+                if now_t < next_frame_at:
+                    time.sleep(next_frame_at - now_t)
+                next_frame_at = max(next_frame_at + video_frame_interval, time.monotonic())
             # 4. 逐張讀取影格, 讀取失敗就停止, 不把斷線當作空位
             ok, frame = cap.read()
             if not ok or frame is None:
-                raise RuntimeError("無法讀取相機影格，已停止辨識；請確認 Iriun 連線。")
+                if using_video and args.loop:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    ok, frame = cap.read()
+                if not ok or frame is None:
+                    if using_video:
+                        print("影片播放結束。")
+                        break
+                    raise RuntimeError("無法讀取相機影格，已停止辨識；請確認 Iriun 連線。")
             if live:
                 height, width = frame.shape[:2]
             elif frame.shape[:2] != (height, width):
@@ -214,7 +258,13 @@ def main():
                     state.update(detected, now, args.occupy_seconds, args.empty_seconds)
                     if firebase:
                         status = "checking" if state.occupied is None else state.occupied
-                        firebase.update_status(seat["id"], status)
+                        if fixed_status_cache.get(seat["id"]) != status:
+                            firebase.update_status(seat["id"], status)
+                            fixed_status_cache[seat["id"]] = status
+
+            if firebase and rest is not None and now - last_heartbeat_at >= HEARTBEAT_INTERVAL:
+                firebase.update_heartbeat(rest, "online")
+                last_heartbeat_at = now
 
             # 藍框為偵測到坐姿的人，灰框為其餘人。
             for box, is_seated, is_moving in zip(boxes, seated, moving):
@@ -275,15 +325,27 @@ def main():
             unknown = len(seat_rows) - available - occupied
             cv2.putText(frame, f"Available: {available}/{len(seat_rows)}  Occupied: {occupied}  Checking: {unknown}",
                         (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 2)
+            if args.preview_file is not None and now - last_preview_at >= 0.1:
+                ok_jpg, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                if ok_jpg:
+                    tmp_jpg = args.preview_file.with_suffix(".jpg.tmp")
+                    try:
+                        tmp_jpg.write_bytes(buf.tobytes())
+                        tmp_jpg.replace(args.preview_file)
+                        last_preview_at = now
+                    except OSError:
+                        pass
             # 8. 顯示結果並處理鍵盤和視窗事件, Q 或 Esc 結束
-            cv2.imshow(WINDOW, frame)
-            key = cv2.waitKey(1) & 0xFF
-            if key in (ord("q"), ord("Q"), 27) or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
-                break
+            if not args.headless:
+                cv2.imshow(WINDOW, frame)
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), ord("Q"), 27) or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+                    break
     finally:
         # 即使讀取或辨識發生例外, 也會釋放相機並關閉視窗
         cap.release()
-        cv2.destroyAllWindows()
+        if not args.headless:
+            cv2.destroyAllWindows()
         if live:
             try:
                 if latest_snapshot != saved_snapshot:
@@ -293,6 +355,11 @@ def main():
                     firebase.sync_live_seats(rest, session_id, [], published)
         elif fixed_published:
             firebase.reset_all([seat["id"] for seat in fixed_seats])
+        if firebase and rest is not None:
+            try:
+                firebase.update_heartbeat(rest, "offline")
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
