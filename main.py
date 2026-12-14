@@ -226,7 +226,7 @@ def main():
                 seats = fixed_seats
             moving = motion.update(boxes, now)
             seat_observations, seated = evaluate_seat_occupancy(
-                seats, boxes, keypoints, confidences,
+                seats, boxes, keypoints, confidences, moving=moving,
             )
             if live:
                 active = live_seats.update_occupancy(
