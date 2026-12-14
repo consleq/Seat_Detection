@@ -199,17 +199,24 @@ def detect_empty_scene_with_gemini(frame, gemini_model: str = "gemini-3.5-flash-
     b64_img = base64.b64encode(buf.tobytes()).decode("ascii")
 
     prompt = (
-        "You are a restaurant floorplan vision parser. Analyze this empty dining area photo.\n"
-        "Detect EVERY dining table and EVERY individual chair/stool (including transparent acrylic chairs, "
-        "plastic chairs, cushioned chairs, and bar stools).\n"
-        "Do NOT detect chair legs alone as separate chairs, and do NOT merge separate tables across an aisle.\n"
+        "You are an architectural floorplan vision parser. Analyze this empty dining or classroom photo.\n"
+        "Detect EVERY dining table / bar counter / desk and EVERY visible individual chair or stool "
+        "(including transparent acrylic chairs, plastic chairs, cushioned chairs, and bar stools).\n"
+        "Do NOT detect chair legs alone as separate chairs, do NOT hallucinate completely hidden chairs, "
+        "and do NOT merge separate tables across an aisle.\n"
+        "In addition to image bounding boxes, infer the TRUE top-down 2D architectural floorplan layout:\n"
+        "- For each table: set orientation to \"horizontal\" (long axis left-to-right in top-down view) "
+        "or \"vertical\" (long axis far-to-near in top-down view), and set plan_x (0=far left, 1000=far right) "
+        "and plan_y (0=farthest from camera, 1000=closest to camera) to reflect true top-down relative positions.\n"
+        "- For each chair: assign table_id, side (\"top\" or \"bottom\" for horizontal tables; \"left\" or \"right\" "
+        "for vertical tables), and 1-based order along that side (left-to-right for top/bottom; far-to-near for left/right).\n"
+        "- For single-sided classroom rows or bar counters, put ALL chairs on the single real side only.\n"
         "Return ONLY valid JSON with this exact schema:\n"
         "{\n"
-        '  "tables": [{"id": "T1", "box_2d": [ymin, xmin, ymax, xmax]}],\n'
-        '  "chairs": [{"table_id": "T1", "box_2d": [ymin, xmin, ymax, xmax]}]\n'
+        '  "tables": [{"id": "T1", "orientation": "horizontal", "plan_x": 500, "plan_y": 400, "box_2d": [ymin, xmin, ymax, xmax]}],\n'
+        '  "chairs": [{"table_id": "T1", "side": "bottom", "order": 1, "box_2d": [ymin, xmin, ymax, xmax]}]\n'
         "}\n"
-        "All box_2d coordinates MUST be integers in [0, 1000] normalized to image height (ymin, ymax) and width (xmin, xmax).\n"
-        "Assign each chair's table_id to the exact table it belongs to (use \"\" if no table)."
+        "All box_2d, plan_x, plan_y MUST be integers in [0, 1000]."
     )
 
     payload = {
@@ -307,7 +314,16 @@ def detect_empty_scene_with_gemini(frame, gemini_model: str = "gemini-3.5-flash-
         bw, bh = xyxy[2] - xyxy[0], xyxy[3] - xyxy[1]
         if bw < 40 or bh < 16:
             continue
-        tables.append({"id": str(t.get("id") or f"T{idx}"), "box": xyxy, "conf": 0.95})
+        orient = str(t.get("orientation") or "").strip().lower()
+        plan_x = t.get("plan_x")
+        plan_y = t.get("plan_y")
+        entry = {"id": str(t.get("id") or f"T{idx}"), "box": xyxy, "conf": 0.95}
+        if orient in ("horizontal", "vertical"):
+            entry["hint_vertical"] = (orient == "vertical")
+        if isinstance(plan_x, (int, float)) and isinstance(plan_y, (int, float)):
+            entry["plan_x"] = max(0.0, min(1000.0, float(plan_x)))
+            entry["plan_y"] = max(0.0, min(1000.0, float(plan_y)))
+        tables.append(entry)
 
     raw_chairs = []
     for c in parsed.get("chairs") or []:
@@ -315,10 +331,14 @@ def detect_empty_scene_with_gemini(frame, gemini_model: str = "gemini-3.5-flash-
         if xyxy is None:
             continue
         if _is_valid_chair_box(xyxy, img_w, img_h):
+            side = str(c.get("side") or "").strip().lower()
+            order = c.get("order")
             raw_chairs.append({
                 "box": xyxy,
                 "conf": 0.95,
                 "hint_table_id": str(c.get("table_id") or "").strip(),
+                "hint_side": side if side in ("top", "bottom", "left", "right") else "",
+                "hint_order": float(order) if isinstance(order, (int, float)) else 999.0,
             })
 
     chairs = _dedup_boxes(raw_chairs, iou_th=0.45, containment_th=0.70)
@@ -539,7 +559,11 @@ def build_2d_floorplan(tables: list[dict], chairs: list[dict], img_w: int, img_h
         gy = y1 + (y2 - y1) * 0.65
         bw = x2 - x1
         bh = y2 - y1
-        is_vertical = (x2 >= img_w * 0.92) and (bh >= bw * 0.85)
+        is_vertical = (
+            bool(t["hint_vertical"])
+            if "hint_vertical" in t
+            else ((x2 >= img_w * 0.92) and (bh >= bw * 0.85))
+        )
         tbl_nodes.append({
             "id": t["id"],
             "label": t["id"],
@@ -547,6 +571,8 @@ def build_2d_floorplan(tables: list[dict], chairs: list[dict], img_w: int, img_h
             "cam_cx": cx,
             "cam_cy": gy,
             "vertical": is_vertical,
+            "plan_x": t.get("plan_x"),
+            "plan_y": t.get("plan_y"),
             "cx": 0.0,
             "cy": 0.0,
             "seats": [],
@@ -560,7 +586,14 @@ def build_2d_floorplan(tables: list[dict], chairs: list[dict], img_w: int, img_h
         scy = float(by2)
         sbw = max(24.0, float(bx2 - bx1))
         sbh = max(24.0, float(by2 - by1))
-        seat_item = {"box": ch["box"], "scx": scx, "scy": scy, "bh": sbh}
+        seat_item = {
+            "box": ch["box"],
+            "scx": scx,
+            "scy": scy,
+            "bh": sbh,
+            "hint_side": ch.get("hint_side", ""),
+            "hint_order": ch.get("hint_order", 999.0),
+        }
 
         # 若外部 VLM（Gemini）已給出有效語意歸屬桌號，優先沿用該桌歸屬
         hint_tid = ch.get("hint_table_id", "")
@@ -643,26 +676,46 @@ def build_2d_floorplan(tables: list[dict], chairs: list[dict], img_w: int, img_h
     max_gy = max(t["ground_y"] for t in tbl_nodes)
     span_gy = max(1.0, max_gy - min_gy)
 
-    for t in tbl_nodes:
-        depth_front = (t["front_raw"] - min_f) / span_f if len(tbl_nodes) > 1 else 0.5
-        y_front = (t["ground_y"] - min_gy) / span_gy if len(tbl_nodes) > 1 else 0.5
-        # 混合 60% 椅高景深 + 40% 地板 Y 位置，避免單桌遮擋導致極端跳位
-        front_ratio = 0.60 * depth_front + 0.40 * y_front
+    # 若全數桌子皆具備 Gemini 直接提供的 2D 俯視座標 (plan_x, plan_y)，優先直接使用；否則走單目椅高景深反推
+    use_vlm_plan = bool(tbl_nodes) and all(
+        t.get("plan_x") is not None and t.get("plan_y") is not None for t in tbl_nodes
+    )
 
-        # 遠端梯形橫向展開補償（越遠離鏡頭的桌子越往外展開回真實寬度）
-        x_offset_norm = (t["ground_x"] - img_w / 2.0) / (img_w / 2.0)
-        unwarped_x_norm = max(-1.0, min(1.0, x_offset_norm * (1.0 + 0.35 * (1.0 - front_ratio))))
-        stage_x_ratio = (unwarped_x_norm + 1.0) / 2.0
+    if use_vlm_plan:
+        for t in tbl_nodes:
+            t["cx"] = SAFE_X_MIN + 76 + (t["plan_x"] / 1000.0) * (SAFE_X_MAX - SAFE_X_MIN - 152)
+            t["cy"] = SAFE_Y_MIN + 56 + (t["plan_y"] / 1000.0) * (SAFE_Y_MAX - SAFE_Y_MIN - 112)
+    else:
+        for t in tbl_nodes:
+            depth_front = (t["front_raw"] - min_f) / span_f if len(tbl_nodes) > 1 else 0.5
+            y_front = (t["ground_y"] - min_gy) / span_gy if len(tbl_nodes) > 1 else 0.5
+            # 混合 60% 椅高景深 + 40% 地板 Y 位置，避免單桌遮擋導致極端跳位
+            front_ratio = 0.60 * depth_front + 0.40 * y_front
 
-        t["cx"] = SAFE_X_MIN + 80 + stage_x_ratio * (SAFE_X_MAX - SAFE_X_MIN - 160)
-        t["cy"] = SAFE_Y_MIN + 56 + front_ratio * (SAFE_Y_MAX - SAFE_Y_MIN - 112)
+            # 遠端梯形橫向展開補償（越遠離鏡頭的桌子越往外展開回真實寬度）
+            x_offset_norm = (t["ground_x"] - img_w / 2.0) / (img_w / 2.0)
+            unwarped_x_norm = max(-1.0, min(1.0, x_offset_norm * (1.0 + 0.35 * (1.0 - front_ratio))))
+            stage_x_ratio = (unwarped_x_norm + 1.0) / 2.0
 
-    # 2. 依歸屬椅子數與 PCA 主軸分側，計算每張 2D 桌子的實際長寬與包圍盒
+            t["cx"] = SAFE_X_MIN + 80 + stage_x_ratio * (SAFE_X_MAX - SAFE_X_MIN - 160)
+            t["cy"] = SAFE_Y_MIN + 56 + front_ratio * (SAFE_Y_MAX - SAFE_Y_MIN - 112)
+
+    # 2. 依歸屬椅子數與語意側邊（或幾何分側），計算每張 2D 桌子的實際長寬與包圍盒
     for t in tbl_nodes:
         if t["vertical"]:
-            t["left_seats"], t["right_seats"] = _split_and_sort_by_axis(
-                t["seats"], t["cam_cx"], t["cam_cy"], vertical=True
-            )
+            if all(s.get("hint_side") in ("left", "right") for s in t["seats"]):
+                t["left_seats"] = sorted(
+                    [s for s in t["seats"] if s["hint_side"] == "left"],
+                    key=lambda s: (s["hint_order"], s["scy"]),
+                )
+                t["right_seats"] = sorted(
+                    [s for s in t["seats"] if s["hint_side"] == "right"],
+                    key=lambda s: (s["hint_order"], s["scy"]),
+                )
+            else:
+                t["left_seats"], t["right_seats"] = _split_and_sort_by_axis(
+                    t["seats"], t["cam_cx"], t["cam_cy"], vertical=True
+                )
             rows = max(2, len(t["left_seats"]), len(t["right_seats"]))
             t["w"] = TABLE_THICKNESS
             t["h"] = max(100, rows * (chair_h + CHAIR_GAP) + 12)
@@ -671,9 +724,19 @@ def build_2d_floorplan(tables: list[dict], chairs: list[dict], img_w: int, img_h
             t["pad_t"] = 0
             t["pad_b"] = 0
         else:
-            t["top_seats"], t["bot_seats"] = _split_and_sort_by_axis(
-                t["seats"], t["cam_cx"], t["cam_cy"], vertical=False
-            )
+            if all(s.get("hint_side") in ("top", "bottom") for s in t["seats"]):
+                t["top_seats"] = sorted(
+                    [s for s in t["seats"] if s["hint_side"] == "top"],
+                    key=lambda s: (s["hint_order"], s["scx"]),
+                )
+                t["bot_seats"] = sorted(
+                    [s for s in t["seats"] if s["hint_side"] == "bottom"],
+                    key=lambda s: (s["hint_order"], s["scx"]),
+                )
+            else:
+                t["top_seats"], t["bot_seats"] = _split_and_sort_by_axis(
+                    t["seats"], t["cam_cx"], t["cam_cy"], vertical=False
+                )
             cols = max(2, len(t["top_seats"]), len(t["bot_seats"]))
             t["w"] = max(110, cols * (chair_w + CHAIR_GAP) + 12)
             t["h"] = TABLE_THICKNESS
