@@ -1,6 +1,7 @@
 """YOLO pose keypoint helpers and the standalone camera demo."""
 
 from dataclasses import dataclass
+from statistics import median
 
 import numpy as np
 
@@ -13,6 +14,8 @@ STAND_NECK_KNEE_RATIO = 1.8
 IOU_THRESHOLD = 0.25
 PERSON_OVERLAP_THRESHOLD = 0.25
 SEATED_KNEE_HEIGHT_RATIO = 0.45
+STAND_HEAD_TABLE_RATIO = 3.5
+RATIO_WINDOW_SECONDS = 1.0
 
 
 def compute_iou(box_a, box_b):
@@ -85,17 +88,55 @@ def is_standing_by_neck_knee(kpts, conf, ratio_th=STAND_NECK_KNEE_RATIO):
     return False
 
 
-def is_standing(kpts, conf, person_box=None, chair_box=None, chest_outside=False, *, moving=False):
-    """先檢查移動，再依姿勢關節及胸口位置判斷站姿。"""
+def frontal_table_ratio(kpts, conf, person_box, table_boxes):
+    """下半身被遮擋時，以桌框上緣估算正面鼻子到桌面與鼻子到肩膀的垂直距離比。"""
+    def visible(i):
+        return (
+            i < len(kpts) and any(kpts[i])
+            and (conf is None or (i < len(conf) and conf[i] >= KPT_CONF_TH))
+        )
 
+    if person_box is None or not all(visible(i) for i in (0, 5, 6)):
+        return None
+    # 任一側已能判讀髖膝，就沿用原有判斷，避免推翻坐姿。
+    if any(visible(h) and visible(k) for h, k in ((11, 13), (12, 14))):
+        return None
+
+    nose_x, nose_y = kpts[0]
+    left, right = sorted((kpts[5][0], kpts[6][0]))
+    shoulder_y = (kpts[5][1] + kpts[6][1]) / 2
+    gap = shoulder_y - nose_y
+    width = right - left
+    # 排除偏側面、雙肩重疊，以及低頭造成分母過小的情形。
+    if not left < nose_x < right or width < gap or gap < max(4, 0.15 * width):
+        return None
+
+    center_x = (left + right) / 2
+    # 僅考慮肩膀下方且與人體相接的桌框，優先取由上往下遇到的第一張桌子。
+    table_y = min((
+        y1 for x1, y1, x2, y2 in table_boxes
+        if x1 <= center_x <= x2 and shoulder_y < y1 <= person_box[3] + 0.25 * gap
+        and y2 > y1
+    ), default=None)
+    return None if table_y is None else (table_y - nose_y) / gap
+
+
+def is_standing(kpts, conf, person_box=None, chair_box=None, chest_outside=False, *, moving=False,
+                table_boxes=()):
+    """先檢查移動，再依姿勢關節及胸口位置判斷站姿。"""
+    return standing_reason(kpts, conf, chest_outside=chest_outside, moving=moving,
+                           person_box=person_box, table_boxes=table_boxes) is not None
+
+
+def standing_reason(kpts, conf, *, chest_outside=False, moving=False, person_box=None,
+                    table_boxes=(), ratio_history=None, now=None):
+    """回傳第一個符合的站姿條件。"""
     # 1. 正在移動的人直接判為站姿。
     if moving:
-        return True
-    if len(kpts) <= 16:
-        return chest_outside
-
+        return "步驟 1：人體框中心位移達門檻"
     def ok(index):
-        return conf is None or (index < len(conf) and conf[index] >= KPT_CONF_TH)
+        return (index < len(kpts) and any(kpts[index])
+                and (conf is None or (index < len(conf) and conf[index] >= KPT_CONF_TH)))
 
     sides = ((11, 13, 15, 5), (12, 14, 16, 6))
 
@@ -109,11 +150,11 @@ def is_standing(kpts, conf, person_box=None, chair_box=None, chest_outside=False
 
     # 3. 脖子到膝蓋 / 脖子到髖部距離比
     if leg_straight and is_standing_by_neck_knee(kpts, conf):
-        return True
+        return f"步驟 2–3：膝角 ≥ {STAND_KNEE_ANGLE}°，且脖子到膝蓋與脖子到髖部的距離比 ≥ {STAND_NECK_KNEE_RATIO}"
 
     # 4. 胸口位置(胸口是否不在對應的座位 ROI 內，由呼叫端算好傳入)
     if chest_outside:
-        return True
+        return "步驟 4：胸口在座位 ROI 外"
 
     # 5. 大腿與軀幹比例
     for hip, knee, _, shoulder in sides:
@@ -123,9 +164,19 @@ def is_standing(kpts, conf, person_box=None, chair_box=None, chest_outside=False
             torso = abs(kpts[hip][1] - kpts[shoulder][1])
             thigh_v = kpts[knee][1] - kpts[hip][1]
             if torso > 0 and thigh_v / torso >= STAND_THIGH_RATIO:
-                return True
+                return f"步驟 5：大腿垂直長度與軀幹長度的比例 ≥ {STAND_THIGH_RATIO}"
 
-    return False
+    # 6. 前面條件均未命中才使用正面遮擋判斷；沒有當幀證據時不沿用舊值。
+    ratio = frontal_table_ratio(kpts, conf, person_box, table_boxes)
+    if ratio is not None:
+        if ratio_history is not None and now is not None:
+            ratio_history.append((now, ratio))
+            while ratio_history and now - ratio_history[0][0] > RATIO_WINDOW_SECONDS:
+                ratio_history.popleft()
+            ratio = median(value for _, value in ratio_history)
+        if ratio >= STAND_HEAD_TABLE_RATIO:
+            return f"步驟 6：正面頭到桌面與頭到肩膀的距離比 ≥ {STAND_HEAD_TABLE_RATIO}"
+    return None
 
 
 def seat_box(points):
@@ -155,7 +206,8 @@ def seated_hip(kpts, conf):
     return None
 
 
-def evaluate_seat_occupancy(seats, boxes, keypoints, confidences, *, moving=None):
+def evaluate_seat_occupancy(seats, boxes, keypoints, confidences, *, moving=None, standing_reasons=None,
+                            table_boxes=(), ratio_histories=None, now=None):
     """先排除移動與站姿，再以坐姿髖部中心判斷逐席占用（True 坐著、None 確認中、False 無人）。"""
     seat_boxes = [seat_box(seat["points"]) for seat in seats]
     observations = [False] * len(seats)
@@ -167,10 +219,14 @@ def evaluate_seat_occupancy(seats, boxes, keypoints, confidences, *, moving=None
             if confidences is not None and index < len(confidences) else None
         )
         is_moving = bool(moving[index]) if moving is not None and index < len(moving) else False
-        # 1. 先判斷移動與站姿（is_standing），判為站姿則不進入坐姿占用判定
-        standing = is_standing(kpts, conf, person_box=person_box, moving=is_moving)
+        reason = standing_reason(
+            kpts, conf, moving=is_moving, person_box=person_box, table_boxes=table_boxes,
+            ratio_history=ratio_histories[index] if ratio_histories is not None else None, now=now,
+        )
+        if standing_reasons is not None:
+            standing_reasons.append(reason)
         # 2. 非站姿才以肩、髖、膝幾何檢查坐姿並取得髖部中心
-        hip = None if standing else seated_hip(kpts, conf)
+        hip = seated_hip(kpts, conf) if reason is None else None
         seated.append(hip is not None)
         overlaps = [seat_overlap_ratio(person_box, box) for box in seat_boxes]
         candidates = [

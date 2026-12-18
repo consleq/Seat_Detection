@@ -92,13 +92,14 @@ class PersonMotion:
         self.threshold = threshold
         self.boxes = []
         self.histories = []
+        self.matches = {}
 
     def update(self, boxes, now):
-        matches = match_boxes(self.boxes, boxes, 0.2)
+        self.matches = match_boxes(self.boxes, boxes, 0.2)
         histories = []
         moving = []
         for index, (x1, y1, x2, y2) in enumerate(boxes):
-            history = self.histories[matches[index]] if index in matches else deque()
+            history = self.histories[self.matches[index]] if index in self.matches else deque()
             x, y, height = (x1 + x2) / 2, (y1 + y2) / 2, y2 - y1
             history.append((now, x, y, height))
             while len(history) > 1 and now - history[1][0] >= MOTION_WINDOW_SECONDS:

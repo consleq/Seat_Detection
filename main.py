@@ -1,7 +1,8 @@
-"""以 YOLO 即時偵測椅子及人體，判斷座位占用。"""
+"""以 YOLO 即時偵測桌椅及人體，判斷座位占用。"""
 
 # argparse 讀取命令列參數
 import argparse
+from collections import deque
 import json
 import math
 from pathlib import Path
@@ -39,8 +40,8 @@ def parse_args():
     parser.add_argument("--seats", type=Path, help="使用固定座位設定檔並關閉即時椅子偵測")
     parser.add_argument("--model", default="yolov8n-pose.pt", help="YOLO 姿勢模型檔案")
     parser.add_argument("--conf", type=float, default=0.4, help="人體偵測信心門檻")
-    parser.add_argument("--chair-model", default="yolov8n.pt", help="YOLO 椅子物件偵測模型檔案")
-    parser.add_argument("--chair-conf", type=float, default=0.35, help="椅子偵測信心門檻")
+    parser.add_argument("--chair-model", default="yolov8n.pt", help="YOLO 桌椅物件偵測模型檔案")
+    parser.add_argument("--chair-conf", type=float, default=0.35, help="桌椅偵測信心門檻")
     parser.add_argument("--occupy-seconds", type=float, default=5.0,
                         help="確認坐姿占用所需秒數")
     parser.add_argument("--empty-seconds", type=float, default=10.0,
@@ -107,8 +108,23 @@ def write_temp_seats(snapshot):
     pending.replace(TEMP_SEATS_PATH)
 
 
+def detect_furniture(model, frame, chair_class, table_class, confidence):
+    classes = [cid for cid in (chair_class, table_class) if cid is not None]
+    chairs, tables = [], []
+    if classes:
+        result = model(frame, classes=classes, conf=confidence, verbose=False)[0]
+        if result.boxes is not None:
+            for box, cid in zip(result.boxes.xyxy.cpu().tolist(), result.boxes.cls.cpu().tolist()):
+                if cid == chair_class:
+                    chairs.append(box)
+                elif cid == table_class:
+                    tables.append(box)
+    return chairs, tables
+
+
 def main():
     args = parse_args()
+    print("正在啟動座位辨識。偵測到站姿時會顯示判定步驟。", flush=True)
     live = args.seats is None
     if live:
         live_seats = LiveSeats()
@@ -123,16 +139,17 @@ def main():
     model = YOLO(args.model)
     if model.task != "pose" or model.names.get(0) != "person":
         raise ValueError("請使用 class 0 為 person 的 YOLO 姿勢模型，例如 yolov8n-pose.pt。")
-    if live:
-        print(f"載入椅子偵測模型 {args.chair_model}（首次使用且本機沒有檔案時，可能需要下載）。")
-        chair_model = YOLO(args.chair_model)
-        if chair_model.task != "detect":
-            raise ValueError("請使用支援 chair 類別的 YOLO 物件偵測模型，例如 yolov8n.pt。")
-        chair_class = next(
-            (class_id for class_id, name in chair_model.names.items() if name == "chair"), None
-        )
-        if chair_class is None:
-            raise ValueError("椅子偵測模型缺少 chair 類別。")
+    print(f"載入桌椅偵測模型 {args.chair_model}。")
+    furniture_model = YOLO(args.chair_model)
+    if furniture_model.task != "detect":
+        raise ValueError("請使用 YOLO 物件偵測模型，例如 yolov8n.pt。")
+    classes = {name: cid for cid, name in furniture_model.names.items()}
+    chair_class = classes.get("chair") if live else None
+    table_class = classes.get("dining table", classes.get("table"))
+    if live and chair_class is None:
+        raise ValueError("椅子偵測模型缺少 chair 類別。")
+    if table_class is None:
+        print("模型缺少 dining table 或 table 類別，略過站姿步驟 6。")
     firebase, rest = (None, None) if args.no_firebase else connect_firebase(args.restaurant_id)
     stable_seats = StableSeats() if live and firebase else None
     session_id = uuid4().hex
@@ -175,6 +192,9 @@ def main():
         print(f"座位內{occupy_rule}判為占用，連續無人 {args.empty_seconds:g} 秒判為空位。")
         print("按 Q / Esc 或關閉視窗結束。")
         next_frame_at = time.monotonic()
+        first_frame = True
+        previous_standing_reasons = []
+        ratio_histories = []
         while True:
             if args.stop_file is not None and args.stop_file.exists():
                 print("收到停止訊號，正在優雅結束。")
@@ -214,20 +234,46 @@ def main():
                 if result.keypoints is None or result.keypoints.conf is None
                 else result.keypoints.conf.cpu().tolist()
             )
+            chair_boxes, table_boxes = detect_furniture(
+                furniture_model, frame, chair_class, table_class, args.chair_conf,
+            )
             now = time.monotonic()
             if live:
-                chair_result = chair_model(
-                    frame, classes=[chair_class], conf=args.chair_conf, verbose=False
-                )[0]
-                chair_boxes = [] if chair_result.boxes is None else chair_result.boxes.xyxy.cpu().tolist()
                 live_seats.update_boxes(chair_boxes, now, width, height)
                 seats = [seat.as_seat() for seat in live_seats.seats]
             else:
                 seats = fixed_seats
             moving = motion.update(boxes, now)
+            ratio_histories = [
+                ratio_histories[motion.matches[i]] if i in motion.matches else deque()
+                for i in range(len(boxes))
+            ]
+            standing_reasons = []
             seat_observations, seated = evaluate_seat_occupancy(
                 seats, boxes, keypoints, confidences, moving=moving,
+                standing_reasons=standing_reasons, table_boxes=table_boxes,
+                ratio_histories=ratio_histories, now=now,
             )
+            for index, reason in enumerate(standing_reasons):
+                previous_index = motion.matches.get(index)
+                previous_reason = (
+                    previous_standing_reasons[previous_index] if previous_index is not None else None
+                )
+                if reason == previous_reason:
+                    continue
+                box = tuple(map(int, boxes[index]))
+                person = f"本幀第 {index + 1} 人 {box}"
+                if reason is None:
+                    posture = "坐姿" if seated[index] else "姿勢未確認"
+                    print(f"[姿勢改變] {person}｜站姿 → {posture}｜先前原因：{previous_reason}", flush=True)
+                elif previous_reason is None:
+                    print(f"[站姿] {person}｜{reason}", flush=True)
+                else:
+                    print(f"[站姿原因改變] {person}｜{previous_reason} → {reason}", flush=True)
+            previous_standing_reasons = standing_reasons
+            if first_frame:
+                print(f"已完成首張影格辨識，偵測到 {len(boxes)} 人、{len(table_boxes)} 張桌子。", flush=True)
+                first_frame = False
             if live:
                 active = live_seats.update_occupancy(
                     seat_observations, now, args.occupy_seconds, args.empty_seconds,
@@ -266,12 +312,22 @@ def main():
                 firebase.update_heartbeat(rest, "online")
                 last_heartbeat_at = now
 
+            for table in table_boxes:
+                x1, y1, x2, y2 = map(int, table)
+                color = (220, 90, 220)
+                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 1)
+                cv2.line(frame, (x1, y1), (x2, y1), color, 3)
+                cv2.putText(frame, "Table", (x1, max(12, y1 - 4)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
+
             # 藍框為偵測到坐姿的人，灰框為其餘人。
-            for box, is_seated, is_moving in zip(boxes, seated, moving):
+            for box, is_seated, is_moving, reason in zip(boxes, seated, moving, standing_reasons):
                 x1, y1, x2, y2 = map(int, box)
                 color = (255, 160, 0) if is_seated else (160, 160, 160)
                 cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2 if is_seated else 1)
                 label = "Sit" if is_seated else ("Moving" if is_moving else "Person")
+                if reason and not is_moving:
+                    label = "Stand"
                 cv2.putText(frame, label, (x1, max(12, y1 - 4)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1)
 
