@@ -87,30 +87,91 @@ class LiveSeats:
         return active
 
 
+# 每個人體 ID 保留最近幾秒的移動軌跡與姿勢紀錄。超過此時間未出現就清除該 ID 的歷史。
+HISTORY_SECONDS = 15.0
+# 同一 ID 持續站立或移動達此秒數後，忽略此人的座位覆蓋，讓空位計時可以進行。
+NON_SEATED_SECONDS = 0.5
+
+
+class PersonTracker:
+    """Align ByteTrack IDs with the original pose rows, including new detections."""
+
+    def __init__(self, confidence):
+        from ultralytics.trackers.byte_tracker import BYTETracker
+        from ultralytics.utils import YAML, IterableSimpleNamespace
+        from ultralytics.utils.checks import check_yaml
+
+        cfg = IterableSimpleNamespace(**YAML.load(check_yaml("bytetrack.yaml")))
+        cfg.track_buffer = 150
+        cfg.track_high_thresh = cfg.new_track_thresh = confidence
+        self.low = cfg.track_low_thresh = min(cfg.track_low_thresh, confidence)
+        self.confidence = confidence
+        self.tracker = BYTETracker(cfg)
+
+    def reset(self):
+        self.tracker.reset()
+
+    def update(self, result):
+        detections = result.boxes.cpu().numpy()
+        # Low scores can recover a track but never assert occupancy.
+        tracks = self.tracker.update(detections)
+        ids = {int(row[-1]): int(row[4]) for row in tracks}
+        keep = (detections.conf >= self.confidence).nonzero()[0].tolist()
+        return result[keep], [ids.get(i) for i in keep]
+
+
+@dataclass
+class PersonHistory:
+    trajectory: deque = field(default_factory=deque)
+    poses: deque = field(default_factory=deque)
+    ratios: deque = field(default_factory=deque)
+    non_seated_since: float | None = None
+
+    def record_pose(self, now, seated, moving, reason):
+        """Record this observation and report sustained standing or motion."""
+        posture = "Sit" if seated else "Moving" if moving else "Stand" if reason else "Unknown"
+        if not reason:
+            self.non_seated_since = None
+        elif self.non_seated_since is None or not self.poses or now - self.poses[-1][0] > 1:
+            self.non_seated_since = now
+        self.poses.append((now, posture, reason))
+        while self.poses and now - self.poses[0][0] > HISTORY_SECONDS:
+            self.poses.popleft()
+        return self.non_seated_since is not None and now - self.non_seated_since >= NON_SEATED_SECONDS
+
+
 class PersonMotion:
     def __init__(self, threshold):
         self.threshold = threshold
-        self.boxes = []
-        self.histories = []
-        self.matches = {}
+        self.histories = {}
 
-    def update(self, boxes, now):
-        self.matches = match_boxes(self.boxes, boxes, 0.2)
+    def update(self, boxes, track_ids, now):
+        self.histories = {
+            tid: h for tid, h in self.histories.items()
+            if now - h.trajectory[-1][0] <= HISTORY_SECONDS
+        }
+        for missing in self.histories.keys() - set(track_ids):
+            self.histories[missing].non_seated_since = None
         histories = []
         moving = []
-        for index, (x1, y1, x2, y2) in enumerate(boxes):
-            history = self.histories[self.matches[index]] if index in self.matches else deque()
+        for tid, (x1, y1, x2, y2) in zip(track_ids, boxes, strict=True):
+            history = self.histories.get(tid)
+            if history is None:
+                history = PersonHistory()
+                if tid is not None:
+                    self.histories[tid] = history
+            path = history.trajectory
             x, y, height = (x1 + x2) / 2, (y1 + y2) / 2, y2 - y1
-            history.append((now, x, y, height))
-            while len(history) > 1 and now - history[1][0] >= MOTION_WINDOW_SECONDS:
-                history.popleft()
-            previous_time, previous_x, previous_y, previous_height = history[0]
+            path.append((now, x, y, height))
+            while now - path[0][0] > HISTORY_SECONDS:
+                path.popleft()
+            previous_time, previous_x, previous_y, previous_height = next(
+                (p for p in reversed(path) if now - p[0] >= MOTION_WINDOW_SECONDS), path[0]
+            )
             moving.append(
                 MOTION_WINDOW_SECONDS / 2 <= now - previous_time <= MOTION_WINDOW_SECONDS * 2
                 and hypot(x - previous_x, y - previous_y)
                 >= self.threshold * (height + previous_height) / 2
             )
             histories.append(history)
-        self.boxes = boxes
-        self.histories = histories
-        return moving
+        return moving, histories

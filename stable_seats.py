@@ -31,8 +31,8 @@ class StableSeat:
 
     def observe(self, seat, now):
         self.last_seen = now
-        if self.box is not None and seat.state.occupied is not None:
-            self.status = seat.state.occupied
+        if self.box is not None:
+            self.status = "checking" if seat.state.occupied is None else seat.state.occupied
 
         if not seat.visible or (self.box is not None and boxes_close(self.box, seat.box)):
             self.candidate = None

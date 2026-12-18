@@ -2,7 +2,6 @@
 
 # argparse 讀取命令列參數
 import argparse
-from collections import deque
 import json
 import math
 from pathlib import Path
@@ -12,7 +11,7 @@ from uuid import uuid4
 
 import cv2
 
-from live_tracking import LiveSeats, PersonMotion
+from live_tracking import LiveSeats, PersonMotion, PersonTracker
 from stable_seats import StableSeats
 from seat_selector import CAMERA_ID, load_seats
 from pose_seat_detection import KPT_CONF_TH, SeatState, evaluate_seat_occupancy
@@ -42,10 +41,10 @@ def parse_args():
     parser.add_argument("--conf", type=float, default=0.4, help="人體偵測信心門檻")
     parser.add_argument("--chair-model", default="yolov8n.pt", help="YOLO 桌椅物件偵測模型檔案")
     parser.add_argument("--chair-conf", type=float, default=0.35, help="桌椅偵測信心門檻")
-    parser.add_argument("--occupy-seconds", type=float, default=5.0,
+    parser.add_argument("--occupy-seconds", type=float, default=0.5,
                         help="確認坐姿占用所需秒數")
-    parser.add_argument("--empty-seconds", type=float, default=10.0,
-                        help="確認空位所需的連續無人秒數（預設 10）")
+    parser.add_argument("--empty-seconds", type=float, default=3.0,
+                        help="確認空位所需的連續無人秒數（預設 3）")
     parser.add_argument("--movement-threshold", type=float, default=0.12,
                         help="顯示 Moving 所需的中心位移與人體框高度比（預設 0.12）")
     parser.add_argument("--no-firebase", action="store_true", help="只執行本機辨識")
@@ -132,6 +131,7 @@ def main():
         config, fixed_seats, width, height = load_fixed_config(args.seats)
         fixed_states = [SeatState() for _ in fixed_seats]
     motion = PersonMotion(args.movement_threshold)
+    tracker = PersonTracker(args.conf)
 
     from ultralytics import YOLO
 
@@ -193,8 +193,6 @@ def main():
         print("按 Q / Esc 或關閉視窗結束。")
         next_frame_at = time.monotonic()
         first_frame = True
-        previous_standing_reasons = []
-        ratio_histories = []
         while True:
             if args.stop_file is not None and args.stop_file.exists():
                 print("收到停止訊號，正在優雅結束。")
@@ -208,6 +206,8 @@ def main():
             ok, frame = cap.read()
             if not ok or frame is None:
                 if using_video and args.loop:
+                    tracker.reset()
+                    motion.histories.clear()
                     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                     ok, frame = cap.read()
                 if not ok or frame is None:
@@ -221,7 +221,8 @@ def main():
                 raise ValueError("實際相機解析度與座位設定不符，請以相同解析度重新框選。")
             # 5. 在完整畫面偵測人體與姿勢, classes=[0] 限定 person 類別
             # 回傳結果是清單, 單張畫面取第 0 筆
-            result = model(frame, classes=[0], conf=args.conf, verbose=False)[0]
+            raw = model(frame, classes=[0], conf=tracker.low, verbose=False)[0]
+            result, track_ids = tracker.update(raw)
             # xyxy 為 [左, 上, 右, 下], 轉到 CPU 後再轉成 Python 清單
             boxes = [] if result.boxes is None else result.boxes.xyxy.cpu().tolist()
             keypoints = ( # 關節點座標, 轉到 CPU 後再轉成 Python 清單
@@ -243,26 +244,21 @@ def main():
                 seats = [seat.as_seat() for seat in live_seats.seats]
             else:
                 seats = fixed_seats
-            moving = motion.update(boxes, now)
-            ratio_histories = [
-                ratio_histories[motion.matches[i]] if i in motion.matches else deque()
-                for i in range(len(boxes))
-            ]
+            moving, histories = motion.update(boxes, track_ids, now)
+            previous_reasons = [h.poses[-1][2] if h.poses else None for h in histories]
             standing_reasons = []
             seat_observations, seated = evaluate_seat_occupancy(
                 seats, boxes, keypoints, confidences, moving=moving,
                 standing_reasons=standing_reasons, table_boxes=table_boxes,
-                ratio_histories=ratio_histories, now=now,
+                histories=histories, now=now,
             )
             for index, reason in enumerate(standing_reasons):
-                previous_index = motion.matches.get(index)
-                previous_reason = (
-                    previous_standing_reasons[previous_index] if previous_index is not None else None
-                )
+                previous_reason = previous_reasons[index]
                 if reason == previous_reason:
                     continue
                 box = tuple(map(int, boxes[index]))
-                person = f"本幀第 {index + 1} 人 {box}"
+                tid = track_ids[index]
+                person = f"ID {tid} {box}" if tid is not None else f"待追蹤 {box}"
                 if reason is None:
                     posture = "坐姿" if seated[index] else "姿勢未確認"
                     print(f"[姿勢改變] {person}｜站姿 → {posture}｜先前原因：{previous_reason}", flush=True)
@@ -270,7 +266,6 @@ def main():
                     print(f"[站姿] {person}｜{reason}", flush=True)
                 else:
                     print(f"[站姿原因改變] {person}｜{previous_reason} → {reason}", flush=True)
-            previous_standing_reasons = standing_reasons
             if first_frame:
                 print(f"已完成首張影格辨識，偵測到 {len(boxes)} 人、{len(table_boxes)} 張桌子。", flush=True)
                 first_frame = False
@@ -321,13 +316,15 @@ def main():
                             cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
 
             # 藍框為偵測到坐姿的人，灰框為其餘人。
-            for box, is_seated, is_moving, reason in zip(boxes, seated, moving, standing_reasons):
+            for box, is_seated, is_moving, reason, tid in zip(boxes, seated, moving, standing_reasons, track_ids):
                 x1, y1, x2, y2 = map(int, box)
                 color = (255, 160, 0) if is_seated else (160, 160, 160)
                 cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2 if is_seated else 1)
                 label = "Sit" if is_seated else ("Moving" if is_moving else "Person")
                 if reason and not is_moving:
                     label = "Stand"
+                if tid is not None:
+                    label = f"ID {tid} {label}"
                 cv2.putText(frame, label, (x1, max(12, y1 - 4)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1)
 

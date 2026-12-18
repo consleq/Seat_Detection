@@ -11,8 +11,14 @@ STAND_KNEE_ANGLE = 160
 STAND_THIGH_RATIO = 0.8
 # 脖子到膝蓋距離 / 脖子到髖部距離 >= 此值視為站姿（坐姿約 1.0~1.3，站姿約 1.8~2.0）
 STAND_NECK_KNEE_RATIO = 1.8
+# 覆蓋率 = 人體框與座位框的交集面積 ÷ 座位框面積。
 IOU_THRESHOLD = 0.25
+
+# 	人體框與座位框交集面積占座位面積的最低比例
 PERSON_OVERLAP_THRESHOLD = 0.25
+# 座位連續無法判定時，先保留上次確認的狀態，達此秒數後轉為確認中（Checking）。
+OCCLUSION_GRACE_SECONDS = 3.0
+
 SEATED_KNEE_HEIGHT_RATIO = 0.45
 STAND_HEAD_TABLE_RATIO = 3.5
 RATIO_WINDOW_SECONDS = 1.0
@@ -207,7 +213,7 @@ def seated_hip(kpts, conf):
 
 
 def evaluate_seat_occupancy(seats, boxes, keypoints, confidences, *, moving=None, standing_reasons=None,
-                            table_boxes=(), ratio_histories=None, now=None):
+                            table_boxes=(), histories=None, now=None):
     """先排除移動與站姿，再以坐姿髖部中心判斷逐席占用（True 坐著、None 確認中、False 無人）。"""
     seat_boxes = [seat_box(seat["points"]) for seat in seats]
     observations = [False] * len(seats)
@@ -219,15 +225,19 @@ def evaluate_seat_occupancy(seats, boxes, keypoints, confidences, *, moving=None
             if confidences is not None and index < len(confidences) else None
         )
         is_moving = bool(moving[index]) if moving is not None and index < len(moving) else False
+        history = histories[index] if histories is not None else None
         reason = standing_reason(
             kpts, conf, moving=is_moving, person_box=person_box, table_boxes=table_boxes,
-            ratio_history=ratio_histories[index] if ratio_histories is not None else None, now=now,
+            ratio_history=history.ratios if history is not None else None, now=now,
         )
         if standing_reasons is not None:
             standing_reasons.append(reason)
         # 2. 非站姿才以肩、髖、膝幾何檢查坐姿並取得髖部中心
         hip = seated_hip(kpts, conf) if reason is None else None
         seated.append(hip is not None)
+        # 同一人持續站立或移動時，不能只靠覆蓋座位來阻止空位計時。
+        if history is not None and history.record_pose(now, hip is not None, is_moving, reason):
+            continue
         overlaps = [seat_overlap_ratio(person_box, box) for box in seat_boxes]
         candidates = [
             seat_index
@@ -251,13 +261,19 @@ class SeatState:
     occupied: bool | None = None
     candidate: bool | None = None
     since: float = 0.0
+    uncertain_since: float | None = None
 
     def update(self, detected, now, occupy_seconds, empty_seconds):
         if self.candidate != detected:
             self.candidate = detected
             self.since = now
         if detected is None:
+            if self.uncertain_since is None:
+                self.uncertain_since = now
+            if now - self.uncertain_since >= OCCLUSION_GRACE_SECONDS:
+                self.occupied = None
             return
+        self.uncertain_since = None
         required = occupy_seconds if detected else empty_seconds
         if now - self.since >= required:
             self.occupied = detected
